@@ -128,6 +128,63 @@ An uncertain outcome must remain on hold. For an upgrade or rollback, drain,
 verify that the chosen version reads the journal and pending assignment, then
 resume under one driver. Reverting a journal could repeat external work.
 
+## Transfer a settled file request
+
+Custom trusted actions can use `cluster_arc.capacity` for a one-use handoff
+when a primary adapter has exhausted its allowance. This is an opt-in library.
+The example plan, CLI and normal file return checks stay unchanged.
+
+Use a dedicated owner-only directory for one execution lane. Hold the host's
+workflow lock while matching the active assignment, checking that all writers
+have stopped and publishing or consuming a transfer. The host authenticates
+the evidence, enforces the same role permissions and preserves all files.
+
+~~~python
+from cluster_arc.capacity import Store, offer
+
+lane = Store(private_directory)
+ticket = offer(attempt, proof, backup)
+lane.publish(ticket, at=current_second)
+claim = lane.take(ticket, checkpoint=verified_checkpoint, at=claim_second)
+# Deliver the original request once, only on a successful take.
+# After independently verifying the returned artifacts, record their seal.
+receipt = lane.finish(ticket, result)
+~~~
+
+- `attempt` contains the role label, a `runtime` profile and the SHA-256
+  commitments `action`, `assignment`, `request`, `scope`, `initial`, `checkpoint`,
+  `instance` and `seal`. Preserve the starting inventory and the last settled
+  checkpoint separately. The slot is keyed by action and role.
+- Both profiles (`runtime` and `backup`) contain adapter, model and effort labels
+  and an opaque `seat` digest. Use separate adapters and seats.
+- `proof` contains `attempt` (the canonical digest of the attempt), an independent
+  `evidence` digest, integer UTC seconds `ended` and `expires`, a positive
+  terminal `exit`, true `verified` and `settled`, false `success` and a structured
+  `limit`. A rejected `five_hour` resource needs an integer `reset` after the
+  stop and at least as late as expiry. A rejected `credits` resource needs
+  integer `remaining` equal to zero. Both require `status` equal to `rejected`.
+  Warnings, diagnostics, unknown usage and elapsed time grant no authority.
+- `result` contains `claim` (its canonical digest), the observed backup
+  `runtime`, a fresh `instance` digest, the same `scope`, the checkpoint as
+  `before`, the returned `after` inventory digest, a new `seal` digest, true
+  `verified`, `settled` and `success`, and integer `exit` equal to zero.
+
+Use `cluster_arc.records.digest` for canonical JSON commitments. Verify the
+claim against independent observations of the executor and returned bytes.
+Only the host can commit a result into its workflow. Retain both identities.
+`lane.inspect(ticket["slot"])` returns the saved ticket, claim and result with
+missing stages set to `None`. An unused slot gives `None`. Use `lane.entries()`
+to reconcile all saved records with the workflow journal and `lane.outstanding()`
+to find the sole unfinished transfer. A read-only observer can use
+`lane.completed(slot)` to verify one sealed result without taking a writer lock.
+The host must still verify its journal and the rest of the lane before acting.
+
+Each backup needs a new instance, separate from primary instances in the same
+lane. A second take is refused even after a crash. Keep the directory and
+journal intact during reconciliation. A missing or damaged record calls for
+independent recovery evidence. See `tests/test_capacity.py` for complete
+synthetic records and interrupted deliveries.
+
 For custom trusted actions use `Workflow`, `Ledger`, `advance` and `drive` directly.
 Hooks must replay deterministically. Each action receives the saved intent and
 must reconcile its ID before submitting work. Raise `Pending` to poll or `Hold`

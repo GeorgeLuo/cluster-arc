@@ -13,4 +13,4 @@ dependencies = []
 cluster-arc = "cluster_arc.cli:main"
 
 [tool.setuptools]
-packages = ["cluster_arc"]
+packages = ["cluster_arc", "cluster_arc.capacity"]
