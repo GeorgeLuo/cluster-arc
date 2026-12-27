@@ -1,0 +1,73 @@
+"""Operate a private workflow directory and print one JSON answer."""
+import argparse
+import os
+from pathlib import Path
+import sqlite3
+
+from .plan import example
+from .records import Hold, Pending, canonical, load, read
+from .runtime import initialize, open_run
+
+
+def parse(args):
+    parser = argparse.ArgumentParser(description=__doc__)
+    choices = parser.add_subparsers(dest="op", required=True)
+    choices.add_parser("example", help="print a sample plan")
+    for op in ("init", "status", "history", "step", "run", "pause", "drain", "resume",
+               "configure", "receive", "restore", "verify"):
+        action = choices.add_parser(op)
+        action.add_argument("root", type=Path)
+        if op == "init":
+            action.add_argument("--plan", type=Path)
+        if op == "history":
+            action.add_argument("--limit", type=int, default=5)
+        if op in ("receive", "configure"):
+            action.add_argument("file", type=Path)
+        if op == "restore":
+            action.add_argument("key")
+            action.add_argument("--confirmed-absent", required=True, metavar="EVIDENCE")
+    return parser.parse_args(args)
+
+
+def run(args):
+    op = args.op
+    if op == "example":
+        return example()
+    if op == "init":
+        return initialize(args.root, load(args.plan.absolute()) if args.plan else None)
+    with open_run(args.root, readonly=op in ("status", "history", "verify")) as job:
+        if op == "status":
+            return job.status()
+        if op == "history":
+            return job.history(args.limit)
+        if op in ("step", "run"):
+            return job.execute(once=op == "step")
+        if op == "configure":
+            return job.control(op, load(args.file.absolute()))
+        if op == "receive":
+            return job.receive(read(args.file.absolute()))
+        if op == "restore":
+            return job.restore(args.key, args.confirmed_absent)
+        if op == "drain":
+            return job.drain()
+        if op == "verify":
+            return job.verify()
+        return job.control(op)
+
+
+def main(argv=None):
+    os.umask(0o077)
+    try:
+        result = run(parse(argv))
+        code = 0
+    except Pending as exc:
+        result = {"waiting": str(exc)}
+        code = 3
+    except Hold as exc:
+        result = {"hold": str(exc)}
+        code = 2
+    except (OSError, sqlite3.Error) as exc:
+        result = {"hold": type(exc).__name__}
+        code = 2
+    print(canonical(result).decode(), flush=True)
+    return code
