@@ -27,10 +27,10 @@ def parse(args):
         if op == "restore":
             action.add_argument("key")
             action.add_argument("--confirmed-absent", required=True, metavar="EVIDENCE")
-    for op in ("context-add", "context-list", "context-clear"):
+    for op in ("context-add", "context-list", "context-clear", "context-trace"):
         action = choices.add_parser(op)
         action.add_argument("root", type=Path)
-        if op == "context-list":
+        if op in ("context-list", "context-trace"):
             action.add_argument("role", nargs="?")
             action.add_argument("--all", action="store_true")
         else:
@@ -46,8 +46,8 @@ def run(args):
         return example()
     if op == "init":
         return initialize(args.root, load(args.plan.absolute()) if args.plan else None)
-    with open_run(args.root, readonly=op in ("status", "history", "verify", "context-list")) as job:
-        if op == "context-list":
+    with open_run(args.root, readonly=op in ("status", "history", "verify", "context-list", "context-trace")) as job:
+        if op in ("context-list", "context-trace"):
             return job.messages(op, args.role, history=args.all)
         if op in ("context-add", "context-clear"):
             text = sys.stdin.read(2049) if args.reason == "-" else args.reason

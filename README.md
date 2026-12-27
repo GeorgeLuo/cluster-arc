@@ -50,6 +50,7 @@ references for larger material. The coordinator never opens them.
 printf '%s\n' 'Check the index against the final outline.' |
   python3 -m cluster_arc context-add "$job" author --reason -
 python3 -m cluster_arc context-list "$job" author
+python3 -m cluster_arc context-trace "$job" author --all
 python3 -m cluster_arc context-clear "$job" ITEM_ID --reason 'Checked by the editor'
 python3 -m cluster_arc context-list "$job" --all
 ~~~
@@ -58,6 +59,15 @@ A note goes into the next newly prepared prompt for that role. It remains open
 on subsequent activations until cleared. A pause, retry, or later operator edit
 leaves a prepared request unchanged. Notes are private run data. Each can be up
 to 2,048 UTF-8 bytes. An oversized batch holds the action for operator review.
+
+Use `context-trace` to check timing without printing private note text. An open
+item is `deferred` if the current request for that role was already prepared
+without it, `prepared` if included, and `queued` when waiting for another
+activation. A missing current delivery record gives `unknown`. The trace lists
+the original intent sequence for each activation and any committed outcome.
+A verified return confirms a successful matching receipt. Only an explicit
+resolution closes a note. Historical deferrals require strictly ordered times.
+Use `--all` to include closed items.
 
 A file adapter receives `context` in the JSON prompt suffix. To let the recipient
 resolve an item, copy the delivery and item IDs into the verified `ok` return

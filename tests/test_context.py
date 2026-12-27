@@ -168,3 +168,91 @@ class Messages(unittest.TestCase):
         with self.assertRaises(Hold):
             initialize(root)
         self.assertFalse(journal.exists())
+
+
+    def test_delivery_timing_does_not_repeat_private_content(self):
+        early = self.job.messages("context-add", "author", "Inspect chart one.")
+        with patch("cluster_arc.journal.now", return_value="2030-01-01T01:30:00+00:00"):
+            intent = self.pending()
+        with patch("cluster_arc.context.now", return_value="2030-01-01T01:30:01+00:00"):
+            late = self.job.messages("context-add", "author", "Inspect chart two.")
+            other = self.job.messages("context-add", "editor", "Inspect chart three.")
+        seq = self.job.status()["seq"]
+        first = self.command("context-trace")
+        rows = {row["id"]: row for row in first["items"]}
+        self.assertEqual(rows[early["id"]]["state"], "prepared")
+        self.assertEqual(rows[late["id"]]["state"], "deferred")
+        self.assertEqual(rows[late["id"]]["deferred"], [seq])
+        self.assertEqual(rows[other["id"]]["state"], "queued")
+        self.assertNotIn("chart", str(first))
+        self.job.drain()
+        self.assertTrue(self.command("context-trace")["paused"])
+        self.job.control("resume")
+        self.assertEqual(self.pending()["id"], intent["id"])
+        claim = resolution(intent, early)
+        self.job.receive(canonical(returned(intent, context_resolution=claim)))
+        self.assertEqual(self.command("context-trace")["items"], first["items"])
+        with patch("cluster_arc.journal.now", return_value="2030-01-01T01:31:00+00:00"):
+            self.job.execute(once=True)
+        second = self.command("context-trace", "author", "--all")
+        self.assertNotIn("appendix", str(second))
+        rows = {row["id"]: row for row in second["items"]}
+        self.assertEqual(set(rows), {early["id"], late["id"]})
+        self.assertEqual(rows[early["id"]]["closed_by"], "recipient")
+        self.assertEqual(rows[early["id"]]["state"], "closed")
+        self.assertEqual([a["verified_return"] for a in rows[early["id"]]["activations"]], [True])
+        self.assertEqual(rows[late["id"]]["state"], "queued")
+        self.assertEqual(rows[late["id"]]["deferred"], [seq])
+        self.job.execute(once=True)
+        self.pending()
+        current = self.command("context-trace", "author")["items"]
+        self.assertEqual(len(current), 1)
+        self.assertEqual(current[0]["state"], "prepared")
+        self.assertEqual(current[0]["id"], late["id"])
+        self.assertNotEqual(current[0]["activations"][0]["intent"], seq)
+
+    def test_missing_or_tampered_evidence_cannot_claim_verified_return(self):
+        self.job.messages("context-add", "author", "Check the references.")
+        intent = self.pending()
+        self.job.receive(canonical(returned(intent)))
+        self.job.execute(once=True)
+        request = self.request(intent)
+        request.chmod(0o600)
+        request.write_bytes(b"changed")
+        with self.assertRaises(Hold):
+            self.command("context-trace")
+
+    def test_failed_return_is_never_a_verified_success_or_a_clear(self):
+        self.job.messages("context-add", "author", "Check the references.")
+        intent = self.pending()
+        self.job.receive(canonical(returned(intent, outcome="failed")))
+        self.job.execute(once=True)
+        row = self.command("context-trace")["items"][0]
+        self.assertEqual(row["state"], "queued")
+        self.assertIsNone(row["closed_by"])
+        self.assertFalse(row["activations"][0]["verified_return"])
+        self.pending()
+        self.assertEqual(len(self.command("context-trace")["items"][0]["activations"]), 2)
+
+    @patch("cluster_arc.context.now", return_value="2025-06-02T16:20:00+00:00")
+    @patch("cluster_arc.journal.now", return_value="2025-06-02T16:20:00+00:00")
+    def test_same_second_receipt_order_and_legacy_uncertainty(self, *_):
+        intent = self.pending()
+        first_seq = self.job.status()["seq"]
+        self.job.control("pause")
+        new = self.job.messages("context-add", "author", "New message.")
+        legacy = self.job.context.add("author", "Preexisting message format.")
+        self.assertEqual(new["timing"]["state"], "deferred")
+        self.assertEqual(new["timing"]["receipt"], self.job.status()["receipt"])
+        self.job.control("resume")
+        self.job.receive(canonical(returned(intent)))
+        self.job.execute(once=True)
+        rows = {i["id"]: i for i in self.command("context-trace")["items"]}
+        self.assertEqual(rows[new["id"]]["deferred"], [first_seq])
+        self.assertEqual(rows[legacy["id"]]["deferred"], [])
+
+    def test_inconsistent_timing_does_not_claim_a_delivery(self):
+        self.job.context.add("author", "Wrong run.",
+                             timing={"seq": 1, "state": "queued", "receipt": "wrong"})
+        with self.assertRaises(Hold):
+            self.command("context-trace")

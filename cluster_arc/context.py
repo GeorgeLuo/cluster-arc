@@ -74,10 +74,12 @@ class Context:
         self._folder(name)
         put(self._path(name, key), data)
 
-    def add(self, target, text):
+    def add(self, target, text, *, timing=None):
         _target(target)
         _text(text, 2048)
         item = dict(id=secrets.token_hex(16), target=target, text=text, created=now())
+        if timing is not None:
+            item["timing"] = timing
         self._save("items", item["id"], item)
         return item
 

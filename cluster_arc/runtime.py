@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 
 from .context import Context, receipts
+from .delivery import timing, trace
 from .driver import advance, describe, drive
 from .journal import Ledger, action_id
 from .plan import assignment, completion, example, text, workflow
@@ -132,13 +133,31 @@ class Run:
         if kind == "result/ok":
             return data["identity"]["role"], data["receipt"]
 
+    @staticmethod
+    def _roles(intent):
+        return (intent["assignment"]["role"],)
+
+    def _verified_delivery(self, intent, record, result):
+        sent = intent["assignment"]["suffix"].get("context")
+        require(sent == record["context"], "Journal and message delivery disagree")
+        data = result["data"]
+        raw = read(self._check(intent))
+        require(data["id"] == intent["id"] and sha(raw) == data["receipt"]
+                and data["identity"]["role"] == record["target"], "Changed message return")
+        return result["kind"] == "result/ok"
+
     def messages(self, op, argument=None, reason="", *, history=False):
         if op == "context-list":
             return self.context.items(argument, history=history)
         with exclusive(self.root / "advance.lock", wait=True):
+            if op == "context-trace":
+                return trace(self.db, self.context, self._roles, self._verified_delivery,
+                             target=argument, history=history)
             if op == "context-add":
-                require(argument in self.db.replay()["staff"]["profiles"], "Unknown role")
-                return self.context.add(argument, reason)
+                state = self.db.replay()
+                require(argument in state["staff"]["profiles"], "Unknown role")
+                when = timing(state, self.context, self._roles, argument)
+                return self.context.add(argument, reason, timing=when)
             require(op == "context-clear", "Unknown context operation")
             return self.context.clear(argument, reason or "Operator cleared")
 
