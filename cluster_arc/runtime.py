@@ -3,13 +3,15 @@ from contextlib import closing, contextmanager
 import fcntl
 import os
 import secrets
+import sqlite3
 from pathlib import Path
 
+from .context import Context, receipts
 from .driver import advance, describe, drive
-from .journal import Ledger
+from .journal import Ledger, action_id
 from .plan import assignment, completion, example, text, workflow
 from .records import (
-    Pending, canonical, decode, digest, directory, exclusive,
+    Hold, Pending, canonical, decode, digest, directory, exclusive,
     load, put, read, require, sha,
 )
 from .usage import aggregate
@@ -37,11 +39,37 @@ def _running(path):
         return False
 
 
+def _check_history(root, db):
+    # Publication follows the committed intent. Snapshot names first so a
+    # concurrent publication cannot look older than the journal we inspect.
+    work = {p.name for p in _private(root / "work").iterdir()}
+    require(db.path.is_file() and db.path.stat().st_size, "Missing or empty journal")
+    try:
+        if work:
+            for event, _ in db.events():
+                if event["kind"] == "intent":
+                    work.discard(event["data"].get("id"))
+            require(not work, "Work missing from journal. Restore the original journal")
+        require(db.replay()["phase"] != "empty", "Finish initialization")
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorname", None) == "SQLITE_READONLY_ROLLBACK":
+            raise Hold("Pending SQLite rollback. Preserve and reconcile the journal files") from exc
+        raise Hold("Cannot verify existing journal") from exc
+
+
 def initialize(root, plan=None):
     """Initialize paused. A partial initialization with identical inputs can resume."""
     plan = plan if plan is not None else example()
     flow = workflow(plan)
     root = _private(directory(Path(root).absolute()))
+    work = root / "work"
+    if os.path.lexists(root / "context") or os.path.lexists(root / "driver.lock") or (
+        os.path.lexists(work) and any(_private(work).iterdir())
+    ):
+        # This run progressed beyond initialization. Never recreate its history.
+        require(read(root / "plan.json") == canonical(plan) + b"\n", "Plan changed")
+        with open_run(root, readonly=True) as existing:
+            return existing.status()
     with exclusive(root / "advance.lock"):
         put(root / "plan.json", plan)
         _private(directory(root / "work"))
@@ -59,9 +87,15 @@ def open_run(root, *, readonly=False):
     _private(root / "work")
     plan = load(root / "plan.json")
     journal = root / "journal.sqlite"
-    require(journal.is_file(), "Uninitialized journal")
-    with closing(Ledger(journal, workflow(plan), readonly=readonly)) as db:
-        require(db.replay()["phase"] != "empty", "Finish initialization")
+    require(journal.is_file() and journal.stat().st_size, "Missing or empty journal")
+    flow = workflow(plan)
+    # Opening a writable Ledger can create its schema. Inspect first.
+    with closing(Ledger(journal, flow, readonly=True)) as db:
+        _check_history(root, db)
+        if readonly:
+            yield Run(root, db, plan)
+            return
+    with closing(Ledger(journal, flow)) as db:
         yield Run(root, db, plan)
 
 
@@ -91,6 +125,29 @@ class Run:
         self.root = root
         self.db = db
         self.steps = plan["steps"]
+        self.context = Context(root, lambda: receipts(db, self._accepted))
+
+    @staticmethod
+    def _accepted(kind, data):
+        if kind == "result/ok":
+            return data["identity"]["role"], data["receipt"]
+
+    def messages(self, op, argument=None, reason="", *, history=False):
+        if op == "context-list":
+            return self.context.items(argument, history=history)
+        with exclusive(self.root / "advance.lock", wait=True):
+            if op == "context-add":
+                require(argument in self.db.replay()["staff"]["profiles"], "Unknown role")
+                return self.context.add(argument, reason)
+            require(op == "context-clear", "Unknown context operation")
+            return self.context.clear(argument, reason or "Operator cleared")
+
+    def _bind(self, state):
+        binding = assignment(state, self.steps)
+        record = self.context.prepare(binding["role"], action_id(state))
+        if record["context"]["items"]:
+            binding["suffix"]["context"] = record["context"]
+        return binding
 
     def status(self):
         state = self.db.replay()
@@ -150,11 +207,24 @@ class Run:
                 "Lost or altered request. Reconcile the original key")
         return folder / "return.json"
 
-    def _result(self, state, raw):
+    def _result(self, state, raw, *, seal=False):
         response = decode(raw)
         data = completion(state, response, sha(raw))
         kind = "result/" + response["outcome"]
         require((state["phase"], kind) in self.db.workflow.edges, "Invalid result route")
+        if "context_resolution" in response:
+            intent = state["intent"]
+            target = intent["assignment"]["role"]
+            key = intent["id"]
+            sent = intent["assignment"]["suffix"].get("context")
+            record = self.context.prepared(target, key)
+            require(kind == "result/ok" and sent and record and record["context"] == sent,
+                    "Only successful delivered work may resolve context")
+            resolution = response["context_resolution"]
+            if seal:
+                self.context.stage(target, key, sha(raw), resolution)
+            else:
+                self.context.validate(target, key, resolution)
         return kind, data
 
     def receive(self, raw):
@@ -177,14 +247,14 @@ class Run:
             put(path, local_return(intent))
         elif not path.exists():
             raise Pending("Waiting for a trusted return")
-        return self._result(state, read(path))
+        return self._result(state, read(path), seal=True)
 
     def execute(self, *, once=False, delay=1):
         actions = dict.fromkeys(self.steps, self._poll)
 
         def step():
             return advance(self.db, RELEASE, actions, publish=self._publish,
-                           bind=lambda s: assignment(s, self.steps))
+                           bind=self._bind)
 
         drive(self.root, step, once=once, delay=delay)
         return self.status()
@@ -204,6 +274,7 @@ class Run:
         from .journal import initial
 
         with exclusive(self.root / "advance.lock", wait=True):
+            _check_history(self.root, self.db)
             require(self.db.db.execute("pragma integrity_check").fetchall() == [("ok",)],
                     "Damaged database")
             state = initial()

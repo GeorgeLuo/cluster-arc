@@ -1,6 +1,7 @@
 """A configurable graph for local and file-based work. All hooks are pure."""
 import re
 
+from .context import check_delivery
 from .journal import Workflow
 from .records import canonical, digest, require
 from .usage import normalize
@@ -140,7 +141,7 @@ def completion(state, response, receipt):
     intent = state["intent"]
     binding = intent["assignment"]
     fields(response, ("id", "assignment", "identity", "outcome", "summary", "artifacts"),
-           ("log", "usage"))
+           ("log", "usage", "context_resolution"))
     require(response["id"] == intent["id"] and response["assignment"] == digest(binding),
             "Return belongs to another assignment")
     identity = response["identity"]
@@ -205,7 +206,15 @@ def workflow(plan):
             state["recent"] = [*state["recent"][-15:], data["handoff"]]
 
     def check_intent(state, data):
-        require(data.get("assignment") == assignment(state, steps), "Assignment changed")
+        expected = assignment(state, steps)
+        binding = data.get("assignment")
+        require(isinstance(binding, dict) and isinstance(binding.get("suffix"), dict),
+                "Missing assignment")
+        if "context" in binding["suffix"]:
+            delivery = binding["suffix"]["context"]
+            check_delivery(expected["role"], data["id"], delivery)
+            expected["suffix"]["context"] = delivery
+        require(binding == expected, "Assignment changed")
 
     return Workflow(edges, manual=frozenset({"adopt", "configure"}),
                     validate=validate, apply=apply, check_intent=check_intent)

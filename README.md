@@ -44,6 +44,35 @@ appends the changing task and recent handoffs as JSON. `history` and `memory_byt
 bound the number and encoded size of prior handoffs. Use opaque artifact
 references for larger material. The coordinator never opens them.
 
+## Queue context for a role
+
+~~~sh
+printf '%s\n' 'Check the index against the final outline.' |
+  python3 -m cluster_arc context-add "$job" author --reason -
+python3 -m cluster_arc context-list "$job" author
+python3 -m cluster_arc context-clear "$job" ITEM_ID --reason 'Checked by the editor'
+python3 -m cluster_arc context-list "$job" --all
+~~~
+
+A note goes into the next newly prepared prompt for that role. It remains open
+on subsequent activations until cleared. A pause, retry, or later operator edit
+leaves a prepared request unchanged. Notes are private run data. Each can be up
+to 2,048 UTF-8 bytes. An oversized batch holds the action for operator review.
+
+A file adapter receives `context` in the JSON prompt suffix. To let the recipient
+resolve an item, copy the delivery and item IDs into the verified `ok` return
+and include a supporting observation of at least three words for each item.
+
+~~~json
+{"context_resolution": {"delivery": "<delivery>", "items": [
+  {"id": "<item id>", "evidence": "The index matches all twelve headings."}
+]}}
+~~~
+
+Resolution takes effect when the matching result commits. Omit unaddressed
+items. The harness checks the recipient, delivery and evidence format. The
+trusted adapter and operator remain responsible for the substance of evidence.
+
 ## Connect a file adapter
 
 Read `work/<id>/request.json` under the private run directory. Dispatch once per
