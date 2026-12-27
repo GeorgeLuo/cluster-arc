@@ -70,6 +70,29 @@ class Usage(unittest.TestCase):
         self.assertEqual(normalize(dict(scope="delta", samples=[{"input": 12}, {}],
                                         total={"input": 21}))["input"], 21)
 
+    def test_partial_fields_still_constrain_other_counters(self):
+        for samples, total in (
+            ([{"input": 10, "cache_read": 7}, {}], {"input": 12, "fresh": 6}),
+            ([{"input": 10, "cache_write": 7}, {"fresh": 1}], {"fresh": 7}),
+            ([{"input": 10, "cache_read": 2, "fresh": 3}, {}], {"cache_write": 2}),
+        ):
+            with self.subTest(total=total), self.assertRaises(Hold):
+                normalize(dict(scope="delta", samples=samples, total=total))
+        result = normalize(dict(scope="delta", samples=[{"input": 10, "cache_read": 7}, {}],
+                                total={"input": 12, "fresh": 5}))
+        self.assertIsNone(result["cache_read"])
+
+    def test_cumulative_pairs_with_different_missing_fields(self):
+        prior = cumulative("sample", input=10, fresh=8)
+        impossible = normalize(cumulative("sample", input=13, cache_read=7), prior)
+        self.assertEqual(impossible["status"], "reset")
+        self.assertIsNone(impossible["input"])
+        possible = normalize(cumulative("sample", input=13, cache_read=5), prior)
+        self.assertEqual(possible["status"], "difference")
+        self.assertEqual(possible["input"], 3)
+        self.assertIsNone(possible["cache_read"])
+        self.assertIsNone(possible["fresh"])
+
     def test_malformed_reports_fail_closed(self):
         for report in (
             {"total": {"input": 1}},
