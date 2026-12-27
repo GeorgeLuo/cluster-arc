@@ -31,8 +31,11 @@ after a successful step.
 and use `init "$job" --plan plan.json`. Each step has a task and a table mapping
 allowed result labels to the next step or `done`. The staff object assigns one role
 per step and one profile per role. Use `pause` to stop progress at the next action
-boundary. `drain` also waits for the driver lock to clear. Neither cancels existing
-work. While paused and without an outstanding intent, `configure "$job" staff.json`
+boundary. `drain` also waits for the driver lock to clear and returns the pause
+snapshot verified under that lock. A changed journal receipt during the wait
+puts the command on hold. A later operator action can change the state again.
+Check `status` for current conditions. Both commands preserve existing work.
+While paused and without an outstanding intent, `configure "$job" staff.json`
 accepts the complete staff object for future actions. Resume explicitly.
 
 The local adapter is the offline counter. The file adapter passes model, effort

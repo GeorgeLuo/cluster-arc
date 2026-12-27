@@ -169,14 +169,17 @@ class Run:
         return binding
 
     def status(self):
-        state = self.db.replay()
+        return self._status(self.db.replay())
+
+    def _status(self, state, *, drained=False):
         info = describe(state)
         intent = state["intent"]
         if intent:
             binding = intent["assignment"]
             info["intent"] = {"id": intent["id"], "role": binding["role"],
                               "adapter": binding["profile"]["adapter"]}
-        return dict(info, run=state["run"], running=_running(self.root / "driver.lock"),
+        running = False if drained else _running(self.root / "driver.lock")
+        return dict(info, run=state["run"], running=running,
                     pending=intent is not None, finished=state["phase"] == "done")
 
     def control(self, kind, staff=None):
@@ -184,16 +187,20 @@ class Run:
         with exclusive(self.root / "advance.lock", wait=True):
             state = self.db.replay()
             if kind == "configure" or state["paused"] != (kind == "pause"):
-                self.db.record(kind, staff if kind == "configure" else {}, RELEASE,
-                               expected=state["receipt"])
-        return self.status()
+                state = self.db.record(kind, staff if kind == "configure" else {}, RELEASE,
+                                       expected=state["receipt"])
+            return self._status(state)
 
     def drain(self):
         """Prevent new work and wait for the driver's lease to be released."""
-        self.control("pause")
+        pause = self.control("pause")
         with exclusive(self.root / "driver.lock", wait=True):
-            require(self.db.replay()["paused"], "Run was resumed during drain")
-        return self.status()
+            state = self.db.replay()
+            require(state["paused"], "Run was resumed during drain")
+            require(state["receipt"] == pause["receipt"], "Control changed during drain")
+            # We hold the driver lease. A fresh read after unlocking could
+            # describe another command instead of this pause.
+            return self._status(state, drained=True)
 
     def _folder(self, intent):
         return self.root / "work" / intent["id"]

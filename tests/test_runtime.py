@@ -1,3 +1,5 @@
+from contextlib import contextmanager, redirect_stdout
+import io
 import json
 from pathlib import Path
 import stat
@@ -8,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cluster_arc import Hold, Pending
+from cluster_arc import Hold, Pending, cli
 from cluster_arc.plan import example
 from cluster_arc.records import canonical, digest, exclusive, load
 from cluster_arc.runtime import Run, initialize, open_run
@@ -101,6 +103,78 @@ class Runtime(unittest.TestCase):
             self.assertEqual((request.parent / "return.json").read_bytes(), raw)
             self.assertTrue(reopened.verify()["verified"])
 
+    @contextmanager
+    def competing_control(self, boundary, *events):
+        """Insert an independent control exactly once after a real lock release."""
+        fired = False
+
+        @contextmanager
+        def interleave(path, *, wait=False):
+            nonlocal fired
+            with exclusive(path, wait=wait):
+                yield
+            if path.name == boundary and not fired:
+                fired = True
+                with open_run(self.root) as other:
+                    for kind in events:
+                        other.control(kind)
+
+        with patch("cluster_arc.runtime.exclusive", interleave):
+            yield
+        self.assertTrue(fired)
+
+    def test_drain_rejects_a_replacement_pause(self):
+        job, pending = self.pending()
+        with self.competing_control("advance.lock", "resume", "pause"):
+            with self.assertRaisesRegex(Hold, "Control changed during drain"):
+                job.drain()
+        self.assertTrue(job.status()["paused"])
+        self.assertEqual(job.db.replay()["intent"], pending)
+
+    def test_drain_rejects_a_replacement_of_an_existing_pause(self):
+        job = self.opened()
+        job.control("pause")
+        with self.competing_control("advance.lock", "resume", "pause"):
+            with self.assertRaisesRegex(Hold, "Control changed during drain"):
+                job.drain()
+
+    def test_drain_conflict_reports_one_hold(self):
+        job = self.opened()
+        out = io.StringIO()
+        with self.competing_control("advance.lock", "resume"), redirect_stdout(out), \
+                patch.object(cli.os, "umask"):
+            self.assertEqual(cli.main(["drain", str(self.root)]), 2)
+        self.assertEqual(json.loads(out.getvalue()), {"hold": "Run was resumed during drain"})
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertFalse(job.status()["paused"])
+
+    def test_drain_describes_the_verified_pause_before_a_later_resume(self):
+        job, pending = self.pending()
+        with self.competing_control("driver.lock", "resume"):
+            result = job.drain()
+        self.assertTrue(result["paused"])
+        self.assertFalse(result["running"])
+        self.assertTrue(result["pending"])
+        self.assertEqual(result["intent"]["id"], pending["id"])
+        self.assertNotIn("assignment", result["intent"])
+        self.assertFalse(job.status()["paused"])
+        self.assertEqual(result["seq"] + 1, job.status()["seq"])
+        self.assertEqual(list(job.db.events())[-2][1], result["receipt"])
+
+    def test_control_returns_the_receipt_it_recorded(self):
+        job = self.opened()
+        with self.competing_control("advance.lock", "resume"):
+            result = job.control("pause")
+        self.assertTrue(result["paused"])
+        self.assertEqual(list(job.db.events())[-2][1], result["receipt"])
+        self.assertFalse(job.status()["paused"])
+
+    def test_repeated_drain_keeps_the_exact_status_and_receipt(self):
+        job, _ = self.pending()
+        status = job.control("pause")
+        self.assertEqual(job.drain(), status)
+        self.assertEqual(job.drain(), status)
+        self.assertEqual(job.status(), status)
 
     def test_crash_before_publication_needs_positive_reconciliation(self):
         job = self.opened(file_plan())
