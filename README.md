@@ -5,6 +5,10 @@ journal and a durable request before each effect. Requires Python 3.11+ on a
 POSIX host with local SQLite, hard links and advisory file locks. No service or
 third-party runtime packages are needed.
 
+For a chronological view across roles, see [Follow a team's visible
+output](docs/messages.md). The foreground reader supports history, last N,
+live follow and JSON Lines.
+
 ## Try it from the checkout
 
 ~~~sh

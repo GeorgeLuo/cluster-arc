@@ -11,6 +11,7 @@ dependencies = []
 
 [project.scripts]
 cluster-arc = "cluster_arc.cli:main"
+cluster-arc-messages = "cluster_arc_team.messages:main"
 
 [tool.setuptools]
-packages = ["cluster_arc", "cluster_arc.capacity"]
+packages = ["cluster_arc", "cluster_arc.capacity", "cluster_arc_team"]
