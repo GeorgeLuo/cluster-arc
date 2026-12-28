@@ -9,6 +9,10 @@ For a chronological view across roles, see [Follow a team's visible
 output](docs/messages.md). The foreground reader supports history, last N,
 live follow and JSON Lines.
 
+The [persistent team API](docs/teams.md) supports named worker batches,
+one-use claims, verified deliveries, joins and explicit continuation after
+a halt. It leaves process execution to the host.
+
 ## Try it from the checkout
 
 ~~~sh
