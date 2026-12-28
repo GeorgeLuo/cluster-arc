@@ -64,6 +64,21 @@ The arbiter can issue a distinct corrective dispatch with the prior work
 preserved. Only an independent approval of a joined candidate makes success
 terminal. A corrected round requires its own worker evidence.
 
+### Changing an adapter after a hold
+
+Preserve the previous package, its receipts and all original output. Pause
+admission and independently confirm that no effect is running. An `upgrade`
+binds the current `source` release to a different `target` with an `evidence`
+digest. Each unsettled ticket must already have a recorded stall. Reopen
+the journal with the target release. Replay checks each historical release
+in sequence. The adapter verifies both packages and the authority to change.
+
+After a verified acknowledgment, a paused `reconcile` can settle the existing
+ticket exactly once. Supply the original `held` digest, independent `evidence`
+and a complete `delivery` object. Normal delivery checks still apply. A hold
+alone never authorizes a new submission. An explicit `resume` is still needed
+before the next action.
+
 ## Capacity and wakeups
 
 Use `defer` for a verified exhausted meter before launch. It consumes no turn.

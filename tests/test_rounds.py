@@ -235,6 +235,45 @@ class ReviewTest(unittest.TestCase):
         self.done(self.turn("lead"), "stop")
         self.replay()
 
+    def test_paused_upgrade_and_one_use_reconciliation(self):
+        active = self.turn("arbiter")
+        entry = self.s["active"]["arbiter"]
+        new = digest("successor")
+        change = dict(source=self.release, target=new, evidence=digest("migration"))
+        self.assertRaises(Hold, self.event, "upgrade", **change)
+        self.event("pause")
+        self.assertRaises(Hold, self.event, "upgrade", **change)
+        held = digest("unrecognized projection")
+        self.event("stall", **active, evidence=held)
+        self.assertRaises(Hold, self.event, "upgrade", **(change | dict(source=new)))
+        self.assertRaises(Hold, self.done, active, "dispatch")
+        prior = list(self.log.events())
+        self.event("upgrade", **change)
+        self.assertRaises(Hold, self.log.replay)
+        self.release = new
+        self.log = self.enterContext(closing(Rounds(self.path, new)))
+        self.replay()
+        self.assertEqual(list(self.log.events())[:-1], prior)
+        self.assertEqual(self.s["turns"]["arbiter"], 1)
+        response = dict(**active, request=entry["request"], session=entry["session"],
+                        report=digest("decision"), evidence=digest("settled"), snapshot=self.s["snapshot"],
+                        exit=0, verified=True, action="dispatch", join=None)
+        args = dict(held=held, evidence=digest("independent"), delivery=response)
+        self.assertRaises(Hold, self.event, "reconcile", **(args | dict(held=digest("other"))))
+        for wrong in (dict(id=digest("other")), dict(exit=1), dict(verified=False),
+                      dict(session=digest("other")), dict(action="approve")):
+            self.assertRaises(Hold, self.event, "reconcile", **(args | dict(delivery=response | wrong)))
+        self.event("resume")
+        self.assertIsNone(due(self.s))
+        self.assertRaises(Hold, self.event, "reconcile", **args)
+        self.event("pause")
+        self.event("reconcile", **args)
+        self.assertRaises(Hold, self.event, "reconcile", **args)
+        self.assertIsNone(due(self.s))
+        self.event("resume")
+        self.assertEqual(due(self.s), "lead")
+        self.replay()
+
     def test_release_and_history_are_required(self):
         self.claim("arbiter")
         with closing(Rounds(self.path, digest("different"), readonly=True)) as other:

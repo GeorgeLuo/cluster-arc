@@ -130,6 +130,7 @@ def _deliver(s, d):
                "report", "evidence", "snapshot", "join"))
     role, action = d["role"], d["action"]
     active = _actor(s, d, "acknowledged")
+    require(active["id"] not in s["stalls"], "Explicit reconciliation required")
     _pins(d, "report", "evidence", "snapshot")
     require(d["request"] == active["request"] and d["session"] == active["session"] and
             type(d["exit"]) is int and d["exit"] == 0 and d["verified"] is True,
@@ -180,6 +181,13 @@ class RoundRules:
         if kind in ("pause", "resume"):
             require(not d and s["paused"] == (kind == "resume"), "Invalid pause control")
             return s | dict(paused=kind == "pause")
+        if kind == "upgrade":
+            fields(d, ("source", "target", "evidence"))
+            _pins(d, "source", "target", "evidence")
+            require(s["paused"] and d["source"] != d["target"]
+                    and all(t["id"] in s["stalls"] for t in s["active"].values()),
+                    "Pause and reconcile active processes before changing adapters")
+            return s | dict(upgrades=s.get("upgrades", []) + [d])
         if kind == "note":
             fields(d, ("role", "message", "by"))
             pin(d["message"])
@@ -225,6 +233,15 @@ class RoundRules:
             return s | dict(joined=digest([s["round"], d["reports"], d["snapshot"]]))
         if kind == "deliver":
             return _deliver(s, d)
+        if kind == "reconcile":
+            fields(d, ("held", "evidence", "delivery"))
+            _pins(d, "held", "evidence")
+            entry = d["delivery"]
+            require(s["paused"] and type(entry) is dict and
+                    s["stalls"].get(entry.get("id")) == d["held"],
+                    "No matching paused hold")
+            remaining = {k: v for k, v in s["stalls"].items() if k != entry["id"]}
+            return _deliver(s | dict(stalls=remaining), entry)
         if kind == "defer":
             fields(d, ("role", "id", "evidence", "detected", "started", "reset"))
             require(d["role"] in CONTROLLERS and d["role"] == due(s)
@@ -236,7 +253,8 @@ class RoundRules:
             fields(d, ("role", "id", "evidence", "session", "detected", "started", "reset"))
             active = _actor(s, d, "running", "acknowledged")
             pin(d["evidence"])
-            require(d["role"] in CONTROLLERS and not s["capacity"], "Unexpected capacity event")
+            require(d["role"] in CONTROLLERS and not s["capacity"]
+                    and active["id"] not in s["stalls"], "Unexpected capacity event")
             if d["session"] is not None:
                 s = _bind(s, d["role"], d["session"])
             else:
@@ -284,12 +302,23 @@ class Rounds(Ledger):
                 self.db.execute("pragma synchronous=FULL")
 
     def events(self):
+        expected = None
         for row, receipt in super().events():
-            require(row["release"] == self.release and digest(row) == receipt, "Release mismatch")
+            if expected is None:
+                expected = row["release"]
+                pin(expected)
+            require(row["release"] == expected and digest(row) == receipt, "Release mismatch")
+            if row["kind"] == "upgrade":
+                require(row["data"]["source"] == expected, "Missing predecessor")
+                expected = row["data"]["target"]
+                pin(expected)
             yield row, receipt
+        require(expected in (None, self.release), "Different installed release")
 
     def record(self, kind, data, release, *, expected=None):
         require(release == self.release, "Release mismatch")
+        if kind == "upgrade":
+            require(data.get("source") == release, "Wrong predecessor")
         if kind != "initialize":
             pin(expected)
         return super().record(kind, data, release, expected=expected)
