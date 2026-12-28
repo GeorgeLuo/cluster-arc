@@ -14,6 +14,7 @@ import select
 import sys
 import unicodedata
 
+from . import layout
 from .streams import JsonLines, names
 
 
@@ -99,20 +100,11 @@ class Message:
                     turn=self.turn, phase=self.phase, segment=self.segment,
                     step=self.step, text=self.text, late=late)
 
-    def render(self, late, jsonl):
+    def render(self, late, jsonl, *, width=None, hue=None):
+        """One JSON line, or a human entry that is plain and unwrapped by default."""
         if jsonl:
             return json.dumps(self.public(late), ensure_ascii=False, separators=(",", ":"))
-        parts = [self.time, self.stream + "/" + self.role]
-        if self.segment is not None:
-            parts.append(self.segment)
-        if self.turn is not None:
-            parts.append(f"turn={self.turn}")
-        if self.step is not None:
-            parts.append(f"step={self.step}")
-        parts.append(self.phase)
-        if late:
-            parts.append("late")
-        return " ".join(parts) + "\n  | " + self.text.replace("\n", "\n  | ")
+        return layout.entry(self, late, width, hue)
 
 
 @dataclass
@@ -214,8 +206,10 @@ def display(source, args, *, out=None, err=None, wait=_attached):
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
     timeline = Timeline()
+    terminal = layout.Terminal(out)
     last = args.last
     previous = None
+    gap = ""
     try:
         while True:
             try:
@@ -223,7 +217,12 @@ def display(source, args, *, out=None, err=None, wait=_attached):
             except (OSError, ValueError, OverflowError):
                 snapshot = Snapshot(issues=Counter({"unavailable-source": 1}))
             for msg, late in timeline.merge(snapshot, last):
-                print(msg.render(late, args.jsonl), file=out)
+                if args.jsonl:
+                    print(msg.render(late, True), file=out)
+                else:
+                    style = terminal.style(msg.stream, msg.role)
+                    print(gap + msg.render(late, False, **style), file=out)
+                    gap = "\n"
             out.flush()
             if previous != snapshot.issues:
                 if snapshot.issues:
