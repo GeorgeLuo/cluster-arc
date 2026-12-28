@@ -4,6 +4,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cluster_arc import Hold, Ledger, Pending, Workflow, action_id, advance
 from cluster_arc.bundle import add_return, manifest_lines, pack, unpack
@@ -83,6 +84,69 @@ class Engine(unittest.TestCase):
         for raw in (b'{"x":1, "x":2}', b'{"x":NaN}', b'{"x":1e999}'):
             with self.assertRaises(Hold):
                 decode(raw)
+
+
+class Publication(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(tmp).resolve() / "entry"
+
+    def test_existing_claim_holds_even_for_the_identical_request(self):
+        put(self.path, {"n": 1}, create_only=True)
+        first = self.path.stat()
+        for value in ({"n": 1}, {"n": 2}, b'{"n":1}\n'):
+            with self.assertRaises(Hold):
+                put(self.path, value, create_only=True)
+            self.assertEqual(self.path.stat().st_ino, first.st_ino)
+            self.assertEqual(load(self.path), {"n": 1})
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_repeat_and_replace_still_available_for_ordinary_publication(self):
+        put(self.path, b"first")
+        put(self.path, b"first")
+        with self.assertRaises(Hold):
+            put(self.path, b"first", create_only=True)
+        put(self.path, b"second", change=True)
+        self.assertEqual(self.path.read_bytes(), b"second")
+
+    def test_conflicting_or_ambiguous_options_create_nothing(self):
+        for options in (dict(create_only=True, change=True), dict(create_only=1),
+                        dict(create_only=None), dict(create_only="false")):
+            with self.assertRaises(Hold):
+                put(self.path, b"nothing", **options)
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_atomic_collision_does_not_grant_a_second_claim(self):
+        # Interleave at publication so a separate existence check cannot decide.
+        from os import link
+
+        def publish_first(source, target):
+            with patch("cluster_arc.records.os.link", link):
+                put(target, b"same", create_only=True)
+            link(source, target)
+
+        with patch("cluster_arc.records.os.link", publish_first), self.assertRaises(Hold):
+            put(self.path, b"same", create_only=True)
+        self.assertEqual(self.path.read_bytes(), b"same")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_interrupted_sync_leaves_a_claim_to_reconcile(self):
+        with patch("cluster_arc.records.syncdir", side_effect=OSError), self.assertRaises(OSError):
+            put(self.path, b"pending", create_only=True)
+        with self.assertRaises(Hold):
+            put(self.path, b"pending", create_only=True)
+        self.assertEqual(self.path.read_bytes(), b"pending")
+
+    def test_existing_claim_is_never_read_or_followed(self):
+        self.path.symlink_to(self.path.with_name("absent"))
+        with self.assertRaises(Hold):
+            put(self.path, b"value", create_only=True)
+        self.assertTrue(self.path.is_symlink())
+        self.path.unlink()
+        self.path.mkdir()
+        with patch("cluster_arc.records.hashfile", side_effect=AssertionError), self.assertRaises(Hold):
+            put(self.path, b"value", create_only=True)
+        self.assertTrue(self.path.is_dir())
 
 
 class Bundles(unittest.TestCase):

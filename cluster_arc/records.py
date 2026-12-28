@@ -101,8 +101,14 @@ def directory(path, *, mode=0o700, owner=None):
     return path
 
 
-def put(path, data, *, mode=0o400, owner=None, change=False):
-    """Publish a complete record. Only an identical repeat is implicit."""
+def put(path, data, *, mode=0o400, owner=None, change=False, create_only=False):
+    """Publish a complete record. Identical repeats are allowed by default.
+
+    Use create_only for a durable claim before an external effect. Any prior
+    publication requires reconciliation, including an identical repeat.
+    """
+    require(type(create_only) is bool and not (change and create_only),
+            "Invalid publication mode")
     payload = data if isinstance(data, bytes) else canonical(data) + b"\n"
     folder = path.parent
     require(folder.resolve() == folder and folder.is_dir() and not path.is_symlink(),
@@ -122,6 +128,7 @@ def put(path, data, *, mode=0o400, owner=None, change=False):
             try:
                 os.link(name, path)
             except FileExistsError:
+                require(not create_only, f"Record already exists at {path}")
                 require(hashfile(path) == sha(payload), f"Existing record differs at {path}")
         syncdir(folder)
     finally:

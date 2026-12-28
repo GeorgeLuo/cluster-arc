@@ -131,6 +131,20 @@ An uncertain outcome must remain on hold. For an upgrade or rollback, drain,
 verify that the chosen version reads the journal and pending assignment, then
 resume under one driver. Reverting a journal could repeat external work.
 
+## Claim a single external action
+
+A trusted adapter can call `cluster_arc.records.put(path, request, create_only=True)`
+under the workflow lock before starting an external action. Use a stable path
+for the recorded intent. Only a successful first publication permits the caller
+to proceed. Every existing record raises `Hold`, including an identical request.
+The default `put` behavior still allows identical repeats.
+
+A crash may leave the record in place before the action starts. Keep the record
+and reconcile the original action through independent evidence. A claim cannot
+prove that an external action ran or completed. Protect claims from removal or
+replacement and keep them across restarts. Combining `create_only` with `change`
+is invalid.
+
 ## Transfer a settled file request
 
 Custom trusted actions can use `cluster_arc.capacity` for a one-use handoff
