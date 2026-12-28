@@ -1,0 +1,88 @@
+# Independent review across rounds
+
+Use `cluster_arc_team.rounds.Rounds` for a persistent arbiter, an implementation
+lead and named workers. The arbiter authors each dispatch and judges proposed
+success. The lead assigns work and reports the outcome. The journal records
+their decisions and checks the ordering, identity and evidence requirements.
+It cannot decide whether a report is true.
+
+## Start and inspect
+
+```python
+from contextlib import closing
+from cluster_arc.records import digest
+from cluster_arc_team.rounds import Rounds, due, ticket
+
+profiles = {role: {"model": role, "effort": None}
+            for role in ("arbiter", "lead", "worker")}
+release = digest("example release")
+with closing(Rounds("review.db", release, create=True)) as log:
+    state = log.record("initialize", dict(
+        run=digest("example run"), profiles=profiles,
+        context=digest("authorized history"), snapshot=digest("initial inventory"),
+        window=3600), release)
+    role = due(state)
+    key = ticket(state, role)
+    state = log.append(state["receipt"], "claim",
+        id=key, role=role, request=digest("exact request"), basis=state["basis"],
+        by=None, after=None, session=None)
+
+with closing(Rounds("review.db", release, readonly=True)) as reader:
+    assert reader.replay() == state
+    assert due(state) is None
+```
+
+Use a unique private directory. Each digest above represents an artifact the
+host must retain and verify. Bind the initial context to a manifest containing
+the exact source history, current instruction and supporting material. Delimit
+historical conversation as data. A new role starts with no inherited identity.
+The adapter should verify reception of the full input and retain that proof.
+
+## Effect contract
+
+Append with the current receipt under an exclusive admission lock. Each step
+returns the new replayed state. The host must hold that lock across the final
+pause check, claim, actual launch and start record. Release it while the
+external work runs. Persist output bytes before appending their references.
+
+| Event | Binding and effect |
+| --- | --- |
+| `claim` | Derive a ticket from the current head. Supply the exact request hash and basis. Controllers use the current basis and no parent. Workers require the active acknowledged lead ticket as `by` and the latest dispatch hash as basis. Set `after` to that role's prior ticket, if any. |
+| `started` | Record the ticket, role, launch proof and exact configured profile. |
+| `acknowledge` | Bind the exact request, basis, evidence and verified session digest to the ticket. Subsequent turns must use that session. Different roles must have distinct identities. |
+| `fault` | Capture a task stop with evidence from an active role. Close new assignments immediately and retain outstanding returns. |
+| `join` | The acknowledged lead joins the current nonempty worker report map and a verified work snapshot with no outstanding workers or fault. A new assignment invalidates this join. |
+| `deliver` | Require the active acknowledged role and ticket, matching session and request, zero exit, explicit verification, action, evidence, report and snapshot. Only a candidate supplies a join digest. |
+| `note` | Store a message digest for an authorized recipient. Lead-to-worker notes require the live lead ticket. A note alone cannot create work. |
+| `pause`, `resume` | Stop or reopen admission. Already launched work can settle. A paused controller may return a checkpoint retaining its outstanding decision. |
+| `stall` | Preserve a ticket and evidence when delivery or launch cannot be resolved. Pause and resume cannot clear this hold. Reconcile against independent evidence before any further effect. |
+
+A lead can yield after an assignment. Only after all workers settle can the
+lead continue. A worker returns a report or stop. A lead stop and a lead
+candidate both go to the arbiter. A candidate must match the joined inventory.
+The arbiter can issue a distinct corrective dispatch with the prior work
+preserved. Only an independent approval of a joined candidate makes success
+terminal. A corrected round requires its own worker evidence.
+
+## Capacity and wakeups
+
+Use `defer` for a verified exhausted meter before launch. It consumes no turn.
+After an interrupted controller has actually settled, use `capacity` with the
+known session digest and a proof of the interruption. Preserve pending work
+and bind the next request to the same role. Never treat an uncertain effect
+as proof of exhaustion.
+
+Both holds cover the decision roles together. Times are positive integer
+epoch seconds. Use a trustworthy window start plus the configured duration
+or an explicit reset, observing the later boundary if both apply. If neither
+is usable, wait a full window from detection. A release requires the matching
+hold ticket, a clock at or beyond the boundary, and no operator pause.
+
+A host can block on a control or completion notification with a deadline
+only for capacity recovery. Recheck the journal after waking. `due` returns
+no role for paused, in-flight, exhausted, stalled or completed work. An
+unresolved claim survives process loss. Never infer a safe retry from an
+empty output file, elapsed time or the absence of a local process.
+
+See [the replay tests](../tests/test_rounds.py) for complete event payloads,
+correction, follow-up, rejection, late returns and interruption examples.

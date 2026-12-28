@@ -13,6 +13,9 @@ The [persistent team API](docs/teams.md) supports named worker batches,
 one-use claims, verified deliveries, joins and explicit continuation after
 a halt. It leaves process execution to the host.
 
+[Independent review rounds](docs/rounds.md) add a separate dispatch author
+and reviewer, verified handoffs, corrective rounds and shared capacity holds.
+
 ## Try it from the checkout
 
 ~~~sh
