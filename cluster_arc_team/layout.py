@@ -5,8 +5,8 @@ import os
 import re
 import unicodedata
 
-GUTTER = "  | "
-_REST = " " * len(GUTTER)
+# Headings start in the first column. Indented message lines cannot pass for one.
+INDENT = " " * 4
 _WIDEST = 100
 # Red reads as an error and blue is faint on many dark themes. Colors repeat after four.
 _HUES = "1;36", "1;33", "1;35", "1;32"
@@ -67,8 +67,8 @@ def heading(parts, width=None, styled=False):
     result, used = "", 0
     for text, style in parts:
         if used and width is not None and used + 2 + len(text) > width:
-            result += "\n" + _REST
-            used = len(_REST)
+            result += "\n" + INDENT
+            used = len(INDENT)
         elif used:
             result += "  "
             used += 2
@@ -78,13 +78,17 @@ def heading(parts, width=None, styled=False):
 
 
 def body(text, width=None):
-    """Mark every source line with the gutter. Rows added by wrapping leave it blank."""
-    lines = text.strip("\n").split("\n")
-    if width is None:
-        return "\n".join(GUTTER + line for line in lines)
-    room = max(2, width - len(GUTTER))
-    return "\n".join(GUTTER + ("\n" + _REST).join(fold(line.expandtabs(), room))
-                     for line in lines)
+    """Indent every row with text. Blank lines are empty, and outer ones are dropped."""
+    rows = []
+    for line in text.split("\n"):
+        if not line.strip():
+            rows.append("")
+        elif width is None:
+            rows.append(INDENT + line)
+        else:
+            room = max(2, width - len(INDENT))
+            rows.extend(INDENT + row for row in fold(line.expandtabs(), room))
+    return "\n".join(rows).strip("\n")
 
 
 def entry(msg, late, width=None, hue=None):
@@ -98,7 +102,7 @@ def entry(msg, late, width=None, hue=None):
         value = getattr(msg, name)
         if value is not None:
             parts.append((f"{name} {value}", None))
-    return heading(parts, width, hue is not None) + "\n" + body(msg.text, width)
+    return heading(parts, width, hue is not None) + "\n\n" + body(msg.text, width)
 
 
 class Terminal:

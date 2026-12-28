@@ -59,23 +59,26 @@ in-place changes or capture files removed between scans.
 
 ## Reading the output
 
-Each entry has a heading and an indented body. A blank line separates entries.
-This synthetic example shows a 72-column terminal.
+Each entry is a heading, a blank line and an indented message. Another blank
+line separates entries. This synthetic example shows a 72-column terminal.
 
 ~~~text
 2024-04-01 10:02:03Z  worker/editor  progress  turn 2  step 4
-  | Checking the second section. The outline promises three examples
+
+    Checking the second section. The outline promises three examples
     but the draft contains two.
-  | One reference remains.
+    One reference remains.
 
 2024-04-01 10:02:07.250Z  worker/reviewer  FINAL  segment notes  turn 2
-  | Approved with two changes:
-  | - Move the glossary ahead of the index so that readers meet each
+
+    Approved with two changes:
+    - Move the glossary ahead of the index so that readers meet each
       term before they need it.
-  | - Restore the caption.
+    - Restore the caption.
 
 2024-04-01 10:01:58Z  archive/librarian  message  LATE
-  | The source list is ready.
+
+    The source list is ready.
 ~~~
 
 The heading gives the full UTC date and time, stream/role, phase, then any
@@ -83,25 +86,26 @@ segment, turn and step. Times show 0, 3, 6 or 9 fractional digits, whichever
 is the shortest exact form. `FINAL` and `LATE` are capitalized so they stand
 out without color. `LATE` marks an arrival older than one already displayed.
 
-A bar starts each line of the original message. A row without a bar continues
-the line above. Blank lines and indentation inside a message are kept. Only
-blank lines around the whole message are dropped.
+Headings start in the first column. Message lines are always indented by four
+spaces, so text that resembles a heading stays recognizable as text. Line
+breaks, blank lines and indentation inside a message are kept. Blank lines are
+empty, and those around the whole message are dropped.
 
-On a terminal, rows wrap at its current width, up to 100 columns. Resizing
-affects later entries only. Words longer than a row are cut, tabs become spaces
-and a wrapped line keeps at most half a row of indentation. Headings wrap
-between parts, never inside a time or label. Color marks each stream/role pair
-and may repeat after four. Set `NO_COLOR=1` or `TERM=dumb` to turn off color
-and bold.
+On a terminal, rows wrap at its current width, up to 100 columns. A wrapped
+row lines up with the text it continues. Resizing affects later entries only.
+Words longer than a row are cut, tabs become spaces and a wrapped line keeps at
+most half a row of indentation. Headings wrap between parts, never inside a time
+or label. Color marks each stream/role pair and may repeat after four. Set
+`NO_COLOR=1` or `TERM=dumb` to turn off color and bold.
 
-Pipes and files get plain text without wrapping. Each body line is the
-four-character prefix followed by the original line, including tabs. Append
-`| cat` to copy long commands or links from a terminal. A blank line never
-occurs within an entry, so paragraph tools can select whole messages.
+Pipes and files get plain text without wrapping. Each line with text is four
+spaces followed by the original line, including tabs. Append `| cat` to see
+exact line breaks or copy long commands and links from a terminal. Messages can
+contain blank lines, so select whole entries by their headings instead.
 
 ~~~sh
 python3 -BS -m cluster_arc_team.messages "$directory" |
-  awk 'BEGIN {RS = ""; ORS = "\n\n"} $3 == "worker/reviewer"'
+  awk '/^[0-9]/ {show = $3 == "worker/reviewer"} show'
 ~~~
 
 Use `--jsonl` for programs. It has the display fields above, optional values

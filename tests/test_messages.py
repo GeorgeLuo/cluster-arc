@@ -63,7 +63,7 @@ class MessagesTest(unittest.TestCase):
         self.assertEqual(self.read()[0]["text"], "first\n\nsecond\n")
         text = self.read(human=True)
         self.assertEqual("2021-01-01 00:00:10Z  writer/alpha  progress  segment next  turn 1  step 0\n"
-                         "  | first\n  | \n  | second\n", text)
+                         "\n    first\n\n    second\n", text)
         self.assertNotIn("invisible", text)
         self.assertNotIn("invisible", str(self.read()))
 
