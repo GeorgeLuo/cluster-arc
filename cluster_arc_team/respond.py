@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import time
 
 from cluster_arc.records import canonical, require
-from .inquiry import ANSWER_LIMIT, LIMIT, REASONS, answer, attempt, question
+from .inquiry import ANSWER_LIMIT, LIMIT, REASONS, active_key, answer, attempt, question
 
 
 @dataclass(frozen=True)
@@ -70,13 +70,13 @@ def _finish(db, state, item, result):
                      evidence=_proof(db, item, result.proof))
 
 
-def respond(db, state, adapter, *, clock=time.time, sleep=time.sleep):
+def respond(db, state, adapter, *, key=None, clock=time.time, sleep=time.sleep):
     """Own this admission until settlement. Never recover an orphan by re-sending.
 
     prepare() is pure. check() may observe a quota but cannot send the message.
     deliver() must check the actual recipient and own the one external call.
     """
-    key = state["active"]
+    key = active_key(state, key)
     item = state["items"][key]
     require(item["status"] == "accepted" and item["number"] == 0,
             "Expected a fresh admission")
@@ -89,7 +89,7 @@ def respond(db, state, adapter, *, clock=time.time, sleep=time.sleep):
             observing = int(clock())
             result = adapter.check(item, member)
             if result is None:
-                token = attempt(state)
+                token = attempt(state, key)
                 prompt = adapter.prepare(item, member, token, body)
                 require(type(prompt) is bytes and 0 < len(prompt) <= ANSWER_LIMIT,
                         "Invalid outgoing message")
@@ -115,7 +115,7 @@ def respond(db, state, adapter, *, clock=time.time, sleep=time.sleep):
         # A transport failure can still have reached the recipient. Even raw
         # exception text can contain the question or private transport details.
         current = db.replay()
-        if current["receipt"] != state["receipt"] or current["active"] != key:
+        if current["items"][key] != state["items"][key]:
             raise
         item = current["items"][key]
         reason = "ambiguous" if item["status"] == "claimed" else "evidence"

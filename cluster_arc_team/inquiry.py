@@ -63,11 +63,10 @@ def roster(state):
 
 
 def _start(plan):
-    fields(plan, ("team", "approval", "members", "allowed", "limit", "window"))
+    fields(plan, ("team", "approval", "members", "window"))
     pin(plan["team"])
     pin(plan["approval"])
-    for key in ("limit", "window"):
-        require(type(plan[key]) is int and plan[key] > 0, "Invalid channel bounds")
+    require(type(plan["window"]) is int and plan["window"] > 0, "Invalid capacity window")
     members = plan["members"]
     require(type(members) is dict and members, "Missing roster")
     seen = set()
@@ -82,10 +81,7 @@ def _start(plan):
             text(member["profile"]["effort"], 256)
         require(member["session"] not in seen, "Ambiguous member identity")
         seen.add(member["session"])
-    allowed = plan["allowed"]
-    require(type(allowed) is list and allowed and all(type(r) is str and r in members for r in allowed)
-            and len(set(allowed)) == len(allowed), "Invalid recipient policy")
-    return plan | dict(phase="inquiries", items={}, active=None, responses=[])
+    return plan | dict(phase="inquiries", items={}, active={}, last={}, responses=[])
 
 
 def address(state, key, role, content):
@@ -94,7 +90,6 @@ def address(state, key, role, content):
     name(role)
     pin(content)
     require(role in state["members"], "Unknown team member")
-    require(role in state["allowed"], "Recipient not authorized on this channel")
     member = state["members"][role]
     return digest(["inquiry", 1, state["team"], state["approval"], key, role, member, content])
 
@@ -105,15 +100,29 @@ def admission(state, key, role, content):
     if existing is not None:
         require(existing["request"] == ref, "Request ID already bound to different input")
         return existing, False
-    if state["active"]:
-        raise Pending("An earlier inquiry is busy or held")
-    require(len(state["items"]) < state["limit"], "Request allowance already used")
+    if role in state["active"]:
+        raise Pending("This conversation is busy or held")
     return dict(key=key, role=role, content=content, request=ref), True
 
 
-def attempt(state):
-    item = state["items"][state["active"]]
-    return digest([item["request"], state["receipt"], item["number"] + 1])
+def cursor(state, role):
+    """The last settled request on this conversation fences stale senders."""
+    last = state["last"].get(role)
+    return state["items"][last]["request"] if last else state["approval"]
+
+
+def active_key(state, key=None):
+    if key is None:
+        require(len(state["active"]) == 1, "Specify the active request")
+        key = next(iter(state["active"].values()))
+    require(key in state["active"].values(), "No matching active inquiry")
+    return key
+
+
+def attempt(state, key=None):
+    item = state["items"][active_key(state, key)]
+    prior = state["receipt"] if state["legacy"] else cursor(state, item["role"])
+    return digest([item["request"], prior, item["number"] + 1])
 
 
 def _update(state, entry, **changes):
@@ -126,23 +135,33 @@ class InquiryRules:
         require(type(d) is dict, "Invalid record")
         if kind == "initialize":
             require(s["phase"] == "empty", "Already initialized")
-            return _start(d)
+            # Read the original release's receipts in place. New channels have
+            # only a roster. No member permissions or counts survive migration.
+            legacy = {"allowed", "limit"} <= d.keys()
+            plan = {k: v for k, v in d.items() if k not in ("allowed", "limit")} if legacy else d
+            return _start(plan) | dict(legacy=legacy)
         require(s["phase"] == "inquiries", "Channel missing")
+        if kind == "upgrade":
+            fields(d, ("source", "target"))
+            pin(d["target"])
+            require(not s["active"] and d["source"] != d["target"], "Unsettled upgrade")
+            return s | dict(legacy=False)
         if kind == "accept":
             fields(d, ("key", "role", "content", "request"))
             item, fresh = admission(s, d["key"], d["role"], d["content"])
             require(fresh and d == item, "Duplicate or misaddressed request")
-            return _update(s | dict(active=d["key"]), item, status="accepted", number=0,
+            active = {**s["active"], item["role"]: item["key"]}
+            return _update(s | dict(active=active), item, status="accepted", number=0,
                            attempt=None, until=None)
-        require(s["active"] and d.get("key") == s["active"], "No matching active inquiry")
-        entry = s["items"][s["active"]]
+        identifier(d.get("key"))
+        entry = s["items"][active_key(s, d["key"])]
         require(entry["status"] not in TERMINAL and d.get("request") == entry["request"],
                 "Closed or wrong request")
         common = ("key", "request", "attempt")
         if kind == "claim":
             fields(d, common + ("prompt",))
             pin(d["prompt"])
-            require(entry["status"] == "accepted" and d["attempt"] == attempt(s),
+            require(entry["status"] == "accepted" and d["attempt"] == attempt(s, d["key"]),
                     "Unresolved claim or stale launch")
             return _update(s, entry, status="claimed", attempt=d["attempt"], prompt=d["prompt"],
                            number=entry["number"] + 1)
@@ -175,7 +194,9 @@ class InquiryRules:
         pin(d["message"])
         pin(d["output"])
         require(d["message"] not in s["responses"], "Repeated response identity")
-        return _update(s | dict(active=None, responses=s["responses"] + [d["message"]]),
+        active = {k: v for k, v in s["active"].items() if k != entry["role"]}
+        last = {**s["last"], entry["role"]: entry["key"]}
+        return _update(s | dict(active=active, last=last, responses=s["responses"] + [d["message"]]),
                        entry, status="answered", output=d["output"], evidence=d["evidence"])
 
 
@@ -210,18 +231,34 @@ class Inquiries(Ledger):
         require(root.resolve() == root, "Unsafe channel directory")
         root.mkdir(mode=0o700)
         (root / "objects").mkdir(mode=0o700)
-        for n in ("owner", "submit"):
-            put(root / n, b"", mode=0o600, create_only=True)
+        cls.locks(root, plan["members"])
         with closing(Ledger(root / "inquiries.sqlite", InquiryRules())) as db:
             db.record("initialize", plan, release)
         syncdir(root)
         syncdir(root.parent)
         return cls(root, release)
 
+    @staticmethod
+    def locks(root, members):
+        put(root / "commit", b"", mode=0o600, create_only=True)
+        for role in members:
+            name(role)
+            for which in ("owner", "submit"):
+                put(root / f"{which}-{role}", b"", mode=0o600, create_only=True)
+
     def events(self):
+        release = None
         for row, receipt in super().events():
-            require(row["release"] == self.release and digest(row) == receipt, "Release mismatch")
+            if release is None:
+                release = row["release"]
+                pin(release)
+            require(row["release"] == release and digest(row) == receipt, "Release mismatch")
+            if row["kind"] == "upgrade":
+                require(row["data"]["source"] == release, "Wrong predecessor")
+                release = row["data"]["target"]
+                pin(release)
             yield row, receipt
+        require(release == self.release, "Different installed release")
 
     def replay(self):
         state = super().replay()
@@ -242,10 +279,24 @@ class Inquiries(Ledger):
     def record(self, kind, data, release, *, expected=None):
         pin(expected)
         require(release == self.release, "Release mismatch")
+        if kind == "upgrade":
+            require(data["source"] == release, "Wrong predecessor")
         return super().record(kind, data, release, expected=expected)
 
     def append(self, state, kind, **event):
-        return self.record(kind, event, self.release, expected=state["receipt"])
+        # Only the short commit is shared. Calls and waits on other members
+        # may finish while this adapter is receiving its own reply.
+        with self.lock("commit", wait=True):
+            current = self.replay()
+            if current["receipt"] != state["receipt"]:
+                key = event.get("key")
+                old = state["items"].get(key)
+                role = old["role"] if old else event.get("role")
+                require(role in state["members"] and old == current["items"].get(key)
+                        and cursor(state, role) == cursor(current, role)
+                        and state["active"].get(role) == current["active"].get(role),
+                        "Conversation advanced")
+            return self.record(kind, event, self.release, expected=current["receipt"])
 
     def save(self, raw):
         ref = sha(raw)
@@ -278,9 +329,12 @@ class Inquiries(Ledger):
         return state
 
     @contextmanager
-    def lock(self, which="owner", *, reader=False, wait=False):
+    def lock(self, which="owner", *, role=None, reader=False, wait=False):
         """The owner holds this from before acceptance through durable settlement."""
-        require(which in ("owner", "submit"), "Unknown lock")
+        require(which in ("owner", "submit", "commit"), "Unknown lock")
+        if which != "commit":
+            name(role)
+            which += "-" + role
         path = self.folder / which
         _private(path)
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
@@ -289,5 +343,5 @@ class Inquiries(Ledger):
             try:
                 fcntl.flock(stream, op if wait else op | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise Pending("Another caller owns the channel") from exc
+                raise Pending("Another caller owns this conversation") from exc
             yield

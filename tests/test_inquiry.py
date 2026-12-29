@@ -13,9 +13,10 @@ import unittest
 from unittest.mock import patch
 
 from cluster_arc.cli import parse
+from cluster_arc.journal import Ledger
 from cluster_arc.records import Hold, Pending, canonical, digest, put, sha
 from cluster_arc_team import ask
-from cluster_arc_team.inquiry import (Inquiries, LIMIT, admission, attempt, question,
+from cluster_arc_team.inquiry import (Inquiries, InquiryRules, LIMIT, admission, attempt, question,
                                       roster)
 from cluster_arc_team.respond import Blocked, Capacity, Final, respond
 
@@ -25,7 +26,7 @@ def team():
                           profile=dict(model="standard", effort=None))
                for role in ("author", "reader", "helper")}
     return dict(team=digest("team"), approval=digest("sealed"),
-                members=members, allowed=["reader", "helper"], limit=2, window=100)
+                members=members, window=100)
 
 
 class Synthetic:
@@ -57,6 +58,7 @@ class Channel(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.base = self.root / "inquiry"
         (self.base / "kit").mkdir(parents=True)
+        (self.base / "sockets").mkdir()
         put(self.base / "kit/manifest.json", b"fixture")
         self.release = sha(b"fixture")
         self.db = Inquiries.create(self.base / "state", self.release, team())
@@ -105,9 +107,9 @@ class Channel(unittest.TestCase):
 
     def test_cli_errors_never_connect(self):
         self.assertEqual(json.loads(self.cli("--members")[1])["members"],
-                         {"author": False, "reader": True, "helper": True})
+                         ["author", "helper", "reader"])
         with patch.object(ask, "_send", side_effect=AssertionError):
-            for args in (("ghost", "--id", "a"), ("reader",), ("author", "--id", "a"),
+            for args in (("ghost", "--id", "a"), ("ghost",), ("author", "--id", ""),
                          ("reader", "--id", "../bad"), ("--read", "bad"),
                          ("--wait", "a", "--no-wait"), ("--verify", "reader")):
                 code, out, err = self.cli(*args, raw=b"undisclosed text")
@@ -117,10 +119,71 @@ class Channel(unittest.TestCase):
                 self.assertEqual(self.cli("reader", "--id", "a", raw=bad)[0], 2)
         self.assertEqual(self.db.verify()["seq"], 1)
 
+    def test_upgrade_preserves_answer_and_removes_old_channel_policy(self):
+        folder = self.root / "copy"
+        (folder / "objects").mkdir(parents=True)
+        legacy = team() | {"allowed": ["reader"], "limit": 1}
+        with closing(Ledger(folder / "inquiries.sqlite", InquiryRules())) as setup:
+            setup.record("initialize", legacy, self.release)
+        Inquiries.locks(folder, team()["members"])
+        updated = digest("successor")
+        with closing(Inquiries(folder, self.release)) as old:
+            state, fresh = ask.accept(old, self.frame(), lambda *_: None)
+            self.assertTrue(fresh)
+            binding = dict(source=self.release, target=updated)
+            with self.assertRaises(Hold):
+                old.record("upgrade", binding, self.release, expected=state["receipt"])
+            state = respond(old, state, self.adapter)
+            self.assertTrue(state["legacy"])
+            original = ask.result_for(old, "q1", read=True)
+            prefix = list(old.events())
+            with self.assertRaises(Hold):
+                old.record("upgrade", binding | {"source": updated}, self.release,
+                           expected=state["receipt"])
+            old.record("upgrade", binding, self.release, expected=state["receipt"])
+            with self.assertRaises(Hold):
+                old.verify()
+        with closing(Inquiries(folder, updated)) as db:
+            state = db.verify()
+            self.assertFalse(state["legacy"])
+            self.assertNotIn("limit", state)
+            self.assertNotIn("allowed", state)
+            for key, role in (("q2", "reader"), ("q3", "helper"), ("q4", "reader")):
+                frame = ask.packet(state, key, role, b"Continue")[1]
+                accepted, fresh = ask.accept(db, frame, lambda *_: None)
+                self.assertTrue(fresh)
+                state = respond(db, accepted, self.adapter)
+                self.assertEqual(state["last"][role], key)
+            self.assertEqual(list(db.events())[:len(prefix)], prefix)
+            self.assertEqual(ask.result_for(db, "q1", wait=True), original)
+            self.assertEqual(ask.packet(state, "q1", "reader", b"Any observations?\n")[1], None)
+            self.assertEqual(len(self.adapter.calls), 4)
+
+    def test_parallel_admission_same_key_has_only_one_winner(self):
+        raw = self.frame(role="helper")
+        def concurrent(*_):
+            self.accept()
+        with self.assertRaises(Hold):
+            ask.accept(self.db, raw, concurrent)
+        state = self.db.verify()
+        self.assertEqual(state["active"], {"reader": "q1"})
+        self.assertEqual(len(self.finish(state)["responses"]), 1)
+
+    def test_unrelated_settlement_does_not_lose_final(self):
+        reader = self.accept()
+        helper = self.accept(self.frame(key="q2", role="helper"))
+        def deliver(result):
+            respond(self.db, helper, Synthetic(), key="q2")
+            return result
+        self.adapter.rewrite = deliver
+        final = self.finish(reader)
+        self.assertEqual(final["last"], {"reader": "q1", "helper": "q2"})
+        self.assertEqual(self.db.verify(), final)
+
     def test_stale_or_damaged_packet(self):
         raw = self.frame()
         for bad in (raw[:-1], raw + b"x", raw.replace(b"reader", b"helper"), b"",
-                    raw.replace(b'"version":1', b'"version":true'), raw.replace(b"{", b'{ "v":0,', 1)):
+                    raw.replace(b'"version":2', b'"version":true'), raw.replace(b"{", b'{ "v":0,', 1)):
             with self.assertRaises(Hold):
                 self.accept(bad)
         def refuse(*args):
@@ -148,14 +211,63 @@ class Channel(unittest.TestCase):
         self.assertEqual([c[:2] for c in self.adapter.calls],
                          [(k, team()["members"][k]) for k in ("reader", "helper")])
         self.assertEqual(before, self.cli("--read", "q1", "--json"))
+        for index, role in enumerate(["author", "helper", "reader", "reader", "author"]):
+            self.finish(self.accept(self.frame(key="again-" + str(index), role=role)))
+        self.assertEqual(json.loads(self.cli("--verify")[1])["answers"], 7)
+        self.assertEqual(before, self.cli("--read", "q1", "--json"))
+
+    def test_generated_keys_published_before_send_and_recoverable(self):
+        def sender(path, raw):
+            header = json.loads(raw.partition(b"\n")[0])
+            self.assertEqual(json.loads(err.getvalue())["key"], header["key"])
+            self.assertEqual(path.name, "author.sock")
+            self.finish(self.accept(raw))
+            raise ConnectionResetError
+        keys = []
+        with patch.object(ask, "_send", side_effect=sender):
+            for _ in range(3):
+                out, err = io.StringIO(), io.StringIO()
+                code = ask.command(parse(["ask", str(self.root), "author", "--json"]),
+                                   stdin=io.BytesIO(b"same text"), stdout=out, stderr=err)
+                self.assertEqual(code, 0)
+                result = json.loads(out.getvalue())
+                keys.append(result["key"])
+                self.assertEqual(result, json.loads(self.cli("--wait", keys[-1], "--json")[1]))
+        self.assertEqual(len(set(keys)), 3)
+        history = json.loads(self.cli("--history")[1])["requests"]
+        self.assertEqual([item["key"] for item in history], keys)
+        self.assertTrue(all(set(v) == {"key", "role", "status"} for v in history))
+        self.assertEqual(len(self.adapter.calls), 3)
+
+    def test_member_concurrency(self):
+        first = self.accept()
+        other = self.frame("q2", "author")
+        with self.db.lock(role="reader"), self.db.lock(role="author"):
+            second = self.accept(other)
+            self.assertEqual(second["active"], {"reader": "q1", "author": "q2"})
+            with self.assertRaises(Pending):
+                self.frame("q3", "author")
+            self.finish(first)
+            respond(self.db, second, self.adapter, key="q2")
+        self.assertEqual(self.db.verify()["last"], {"reader":"q1", "author":"q2"})
+        self.assertEqual(len(self.adapter.calls), 2)
+
+    def test_endpoint_cannot_retarget(self):
         with self.assertRaises(Hold):
-            self.frame(key="third")
-        self.assertEqual(json.loads(self.cli("--verify")[1])["answers"], 2)
+            ask.accept(self.db, self.frame(), lambda *_: self.fail(), role="helper")
+        self.assertEqual(self.db.verify()["seq"], 1)
+
+    def test_held_role_does_not_block_another(self):
+        self.adapter.checks = [Blocked("identity", {"conflict": True})]
+        self.finish()
+        respond(self.db, self.accept(self.frame("q2", "author")), self.adapter, key="q2")
+        self.assertEqual(self.db.verify()["active"], {"reader": "q1"})
+        self.assertEqual(self.cli("--read", "q2")[0], 0)
 
     def test_framing_busy_and_orphan(self):
-        with self.db.lock(), closing(Inquiries(self.db.folder, self.release)) as other:
+        with self.db.lock(role="reader"), closing(Inquiries(self.db.folder, self.release)) as other:
             with self.assertRaises(Pending):
-                with other.lock():
+                with other.lock(role="reader"):
                     self.fail()
             state = self.accept()
             self.assertEqual(self.cli("--read", "q1")[0], 3)
@@ -180,7 +292,7 @@ class Channel(unittest.TestCase):
             a.send(self.frame())
             a.close()
             self.assertTrue(ask.serve_one(b, self.db, lambda *_: None,
-                                          lambda db, state: self.finish(state)))
+                                          lambda db, state, key: self.finish(state)))
         code, out, err = self.cli("--wait", "q1")
         self.assertEqual((code, out), (0, "Visible reply.\n\nSecond line.\n"))
         self.assertNotIn("Visible", err)
@@ -197,7 +309,7 @@ class Channel(unittest.TestCase):
         self.assertEqual(self.db.verify()["seq"], 1)
 
     def test_cli_and_owner_end_to_end(self):
-        path = self.base / "request.sock"
+        path = self.base / "sockets/helper.sock"
         args = [sys.executable, "-BS", "-W", "error", "-m", "cluster_arc", "ask", str(self.root)]
         checkout = Path(__file__).resolve().parents[1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
@@ -212,7 +324,7 @@ class Channel(unittest.TestCase):
                                       cwd=checkout, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
                     with listener.accept()[0] as conn:
                         ask.serve_one(conn, self.db, lambda *_: None,
-                                      lambda db, state: respond(db, state, self.adapter))
+                                      lambda db, state, key: respond(db, state, self.adapter, key=key))
                     out, err = p.communicate(timeout=10)
                     self.assertEqual(p.returncode, 0, err)
         path.unlink()
@@ -322,7 +434,7 @@ class Channel(unittest.TestCase):
         self.assertEqual(self.cli("--verify")[0], 2)
 
     def test_hostile_link_and_endpoint(self):
-        sock = self.base / "request.sock"
+        sock = self.base / "sockets/reader.sock"
         sock.symlink_to(self.db.path)
         with self.assertRaises(Hold):
             ask._send(sock, b"")

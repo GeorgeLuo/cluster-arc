@@ -1,107 +1,95 @@
 # Ask a retained team member
 
-An installed channel can answer questions about a completed workflow. Each
-member keeps their own session and profile. A reply is conversational data.
-It cannot issue work, advance review, or change the approval.
+Each question resumes the selected member's conversation with its existing
+model and effort. Members keep their own earlier answers across calls. The
+inquiry journal is separate from the completed workflow. Replies cannot issue
+work or change approval.
 
-## Use the CLI
+## Ask and reconnect
 
-Run on the team host under the authorized account. `TEAM` is the team directory.
-The checkout equivalent of `cluster-arc` is `python3 -m cluster_arc`.
-The host may provide a team-local `./ask` wrapper that omits the team path.
+Run on the team host under the project account. Replace TEAM with the team
+directory and reader with a name from the roster.
 
 ~~~sh
 cluster-arc ask TEAM --members
-cluster-arc ask TEAM reader --id review-01 < question.txt
+cluster-arc ask TEAM reader < question.txt
+cluster-arc ask TEAM reader < follow-up.txt
+~~~
+
+The checkout command is `python3 -m cluster_arc ask TEAM`. A team-local wrapper
+can shorten this to `./ask`. From another machine, send the file over SSH.
+
+~~~sh
+ssh -T "$host" 'cd /path/to/team && ./ask reader' < question.txt
+~~~
+
+The CLI prints a generated request ID on stderr before sending, waits and
+prints the visible final reply on stdout. On a terminal, finish stdin with
+Ctrl-D. Each invocation without an explicit ID starts a new request, even
+for identical input. To keep a known ID or return immediately after acceptance,
+use the optional flags below.
+
+~~~sh
+cluster-arc ask TEAM reader --id review-01 --no-wait < question.txt
 cluster-arc ask TEAM --status review-01
 cluster-arc ask TEAM --wait review-01
 cluster-arc ask TEAM --read review-01 --json
+cluster-arc ask TEAM --history
 cluster-arc ask TEAM --verify
 ~~~
 
-`--members` maps each role to its permission on this channel. Use the exact role
-name. Choose one ID before sending and retain it. IDs start with a letter or
-digit and contain up to 64 ASCII letters, digits, underscores and hyphens.
-The CLI takes one nonempty UTF-8 message of at most 64 KiB on stdin. It binds
-every byte, including trailing newlines. Keep the original file private.
+* A disconnected client leaves accepted work on the host. Use `--history`
+  to recover IDs, roles and states. `--wait ID` waits for the recorded request.
+  `--read ID` returns immediately. `--status ID` reports metadata. None of
+  these operations connects to a sender. `--json` preserves exact reply text.
+* If acceptance was unclear, inspect the original ID. Reusing that ID with
+  the same role and bytes returns the existing request if recorded. Changed
+  input or role with the same ID is rejected. Explicit IDs are 1–64 ASCII
+  letters, digits, underscores or hyphens, starting with a letter or digit.
+  The local packet takes up to 64 KiB of nonempty UTF-8, including newlines.
+* One writer owns a conversation through settlement. Different conversations
+  can proceed concurrently. A confirmed capacity hold uses the provider's
+  window and reset. A held or uncertain call requires reconciliation for that
+  member. Never send a replacement for a possibly delivered question.
+* Exit 0 indicates a successful operation, 2 a rejected, held or uncertain
+  operation, 3 a busy conversation or pending immediate read. Ctrl-C detaches
+  the waiter. The stored answer remains available by ID.
 
-The default waits for the matching final reply. `--no-wait` returns a receipt
-after acceptance. `--wait ID` reattaches to the local record without connecting
-to the sender. `--read ID` returns immediately. Plain replies go to stdout with
-receipts on stderr. `--json` returns the exact reply string and receipt in the
-result object. `--status` reports metadata only. `--verify` replays the inquiry
-journal and checks referenced artifacts. It makes no call to the team.
+## Host integration
 
-Over SSH, pipe the private file from the caller and keep the same ID if the
-connection drops. For example, with shell variables for the destination and
-a preinstalled wrapper, run
+The generic CLI uses a local Unix sequential-packet socket and a private
+SQLite journal with POSIX locks. A trusted host adapter owns delivery across
+client disconnects. Protect the account, sockets and release pins. Keep input,
+native handles, captures and private proofs on the host.
 
-~~~sh
-ssh "$host" 'cd /path/to/team && ./ask reader --id review-01' < question.txt
-ssh "$host" 'cd /path/to/team && ./ask --wait review-01'
-~~~
+1. Replay the closed source read-only. For independent rounds, use
+   `inquiry.roster(state)`. Bind `team`, terminal `approval`, `members` and the
+   capacity `window` in seconds. Each member has session and last-turn digests
+   plus a model and effort profile. Every retained member is addressable.
+2. Install `TEAM/inquiry/kit/manifest.json` and create the journal once with
+   `Inquiries.create(folder, release, plan)`. Use `TEAM/inquiry/state` and
+   the manifest SHA-256. Pin the initial receipt and original approval.
+3. Bind a private `TEAM/inquiry/sockets/ROLE.sock` per member. Authenticate the
+   local caller and check isolation and source integrity. Call
+   `ask.serve_one(connection, db, validate, execute, role=role)`. The v2 frame
+   binds exact input, role and the member's last answered request. The owner
+   acknowledges after commit. A short journal lock serializes only appends.
+4. `validate(state, item, body)` checks the retained identity and latest
+   conversation state without sending. `execute(db, state, key)` calls
+   `respond.respond(db, state, adapter, key=key)`. Adapter methods are
+   `check(item, member)`, `prepare(item, member, attempt, body)` and
+   `deliver(item, member, prompt)`. Only the last can send. Return a verified
+   `Final` bound to the request, attempt, input and new visible output, a
+   `Blocked` decision, or `Capacity` with proof of non-delivery. Keep project
+   evidence read-only. Store the updated conversation position for follow-ups.
+5. Observe the latest applicable provider reset or hold. If no reliable
+   boundary is available, wait a full window from detection. Resume only a
+   proved unsubmitted call. A lost owner never authorizes a resend.
 
-Closing a client after admission leaves the host owner running. If the ID has
-no receipt, check the channel and the original ID first. Only submit the exact
-same file, ID and role again. A conflicting reuse fails. A duplicate resolves
-to the first record. Never change IDs to work around a missing acknowledgment.
-
-| Status | Meaning |
-| --- | --- |
-| accepted | Admission is durable. |
-| claimed | An attempt is recorded and delivery may have happened. |
-| capacity | The owner holds the request until the recorded boundary. |
-| answered | A matching, verified visible final response is available. |
-| held | Reconciliation is required. No automatic retry. |
-| uncertain | The owner has gone away without recording settlement. Preserve evidence. |
-
-Exit 0 means the requested operation succeeded. Status and acceptance alone
-do not prove an answer. Exit 2 indicates rejection, hold, uncertainty or an
-unavailable record. Exit 3 means busy or no final reply yet for a nonblocking
-read. Interrupting a waiter returns 130.
-
-## Adapter contract
-
-This is an optional channel. The generic client never imports a job plugin,
-runs a provider, or opens a workflow journal for writing. The host supplies a
-trusted adapter, read-only evidence, and an owner independent of the caller.
-Install under a private real directory with POSIX advisory locks, SQLite and
-a local Unix sequential-packet socket. Protect the account and release pins.
-Digests detect changed bytes. They cannot authenticate a malicious host.
-
-1. Verify the completed source. For independent rounds, replay `Rounds` read-only,
-   then call `inquiry.roster(state)`. Pin `team`, `approval` (the terminal
-   receipt), `members`, `allowed`, `limit` and the capacity `window` in seconds.
-   A member has `session` and `last` digests plus a `profile` with model and
-   effort. Keep all native handles private. Issue the minimum required grants.
-2. Install `TEAM/inquiry/kit/manifest.json`. Initialize once with
-   `Inquiries.create(folder, release, plan)` where folder is
-   `TEAM/inquiry/state` and release is the manifest's SHA-256. Pin the resulting
-   initial receipt independently. Verify that the journal, original approval,
-   session and read-only evidence still match before accepting.
-3. Bind `TEAM/inquiry/request.sock` for the account only. Authenticate the
-   peer, verify the host environment and release, and call
-   `ask.serve_one(connection, db, validate, execute)`. Use an OS-owned process
-   that survives SSH disconnects. The single canonical header and body travel
-   in one packet. The owner locks before acceptance and acknowledges only
-   after commit. A broken acknowledgment cannot start a second call.
-4. `validate(state, item, body)` must be side-effect free.
-   `execute(db, state)` can call `respond.respond(db, state, adapter)`.
-   `adapter.check(item, member)` returns None, a Blocked decision or Capacity.
-   `prepare(item, member, attempt, body)` returns the private message bytes.
-   `deliver(item, member, prompt)` owns one attempt. It must verify the retained
-   identity, model, input receipt and a new visible final message after that
-   input. Return a Final with a unique message digest and private proof,
-   Blocked, or Capacity with positive proof the input was never delivered.
-   Unrecognized results, conflicting evidence and failed calls hold the channel.
-   A clock alone cannot justify retrying an uncertain delivery.
-5. Keep operator data out of command arguments and public logs. Project only
-   the final visible text. Forbid dispatch and writes to the evidence. Preserve
-   raw evidence privately under the site's access controls. Only the adapter
-   can establish real delivery. The journal checks its binding and consistency.
-
-The owner sleeps until the latest applicable window boundary or explicit hold.
-Without a reliable boundary it waits a full window from detection. Recheck
-availability without paid work when the hold expires. Host termination or an
-unrecoverable error requires inspection. Reopening a client never takes
-ownership of an interrupted effect.
+For an existing journal, stop admissions and verify that all requests settled.
+Preserve the original directory. On a private copy of a v1 installation, add
+`Inquiries.locks(folder, members)`, then use the old release to append
+`db.record("upgrade", {"source": old, "target": new}, old, expected=head)`.
+Reopen with the new release. Verify the original receipt chain, every answer
+and each post-answer conversation before switching listeners. An upgrade
+changes neither the roster nor any prior request's ID or receipt.
