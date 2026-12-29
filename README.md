@@ -16,6 +16,10 @@ a halt. It leaves process execution to the host.
 [Independent review rounds](docs/rounds.md) add a separate dispatch author
 and reviewer, verified handoffs, corrective rounds and shared capacity holds.
 
+[Address a retained member](docs/inquiries.md) with `cluster-arc ask`
+after completion. A separate channel owns the question and its reply, so
+reconnecting to a waiter leaves the approved workflow closed.
+
 ## Try it from the checkout
 
 ~~~sh

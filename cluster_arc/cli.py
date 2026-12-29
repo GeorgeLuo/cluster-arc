@@ -8,12 +8,15 @@ import sys
 from .plan import example
 from .records import Hold, Pending, canonical, load, read
 from .runtime import initialize, open_run
+from cluster_arc_team import ask
 
 
 def parse(args):
     parser = argparse.ArgumentParser(description=__doc__)
     choices = parser.add_subparsers(dest="op", required=True)
     choices.add_parser("example", help="print a sample plan")
+    ask.options(choices.add_parser("ask", allow_abbrev=False,
+                                   help="address a retained member without advancing a workflow"))
     for op in ("init", "status", "history", "step", "run", "pause", "drain", "resume",
                "configure", "receive", "restore", "verify"):
         action = choices.add_parser(op)
@@ -74,7 +77,10 @@ def run(args):
 def main(argv=None):
     os.umask(0o077)
     try:
-        result = run(parse(argv))
+        args = parse(argv)
+        if args.op == "ask":
+            return ask.command(args)
+        result = run(args)
         code = 0
     except Pending as exc:
         result = {"waiting": str(exc)}
