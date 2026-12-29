@@ -233,3 +233,9 @@ For custom trusted actions use `Workflow`, `Ledger`, `advance` and `drive` direc
 Hooks must replay deterministically. Each action receives the saved intent and
 must reconcile its ID before submitting work. Raise `Pending` to poll or `Hold`
 for operator intervention. Run tests with `python3 -m unittest discover -s tests`.
+
+### Switch a service to another build
+
+For an adapter that runs as a service, [check and select the build](docs/switch.md)
+at a paused checkpoint. The same command can select an existing build again or
+return to a previous one without rewinding work.

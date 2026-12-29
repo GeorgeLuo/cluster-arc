@@ -1,0 +1,46 @@
+# Switch at a checkpoint
+
+Use this when the running service must change executables. Pause admission,
+drain calls and stop the driver. Keep its lease file. Preserve the work directory,
+provider state, pending inputs, reports and any files on temporary mounts.
+Keep both builds available by content digest.
+
+Run the check with your trusted local adapter and the generation from its status.
+
+```sh
+python3 -m cluster_arc.switch "$job" --site "$adapter" \
+  --source "$current" --target "$candidate" --generation "$generation" \
+  --expect "$paused_receipt"
+```
+
+Repeat with `--apply` to commit the selection. Start the **same** service through
+its normal owner. Verify the selected digest, journal, member identities and
+message tail before resuming admission. No agent runs during selection. If
+acknowledgment is lost, read `current()` before taking further action. A bounce
+uses the current digest as the target. A rollback selects the previous build at
+a fresh, settled checkpoint with the current generation. Never restore a stale
+copy over newer work.
+
+## Service integration
+
+The site file defines `builds(job)` returning `cluster_arc.switch.Builds` with
+an empty private directory reserved for switch records, the **same** lock file
+the driver takes, the original executable digest and a `probe(build)` callable.
+The directory is initialized once. Keep its records with the journal. The
+driver must check `current()` under the lease on every start, verify the
+selected executable and refuse stale entrypoints. Stop, start, isolation and
+operator pause ownership remain the service manager's responsibility.
+
+The probe verifies the installed content, then uses that build's read-only replay
+to return `build`, `paused`, `settled`, and SHA-256 digests for `job`, `head`,
+`roles`, `work`, `pending`, `messages` and `artifacts`. Include every session,
+input and receipt needed to resume. Report `settled` only with no outstanding
+external effects, writers, or ambiguous submissions. For a different journal
+format use a versioned reader or a separately staged conversion and compare the
+same logical digests. Abort if the older build cannot represent newer work.
+
+Selection takes the driver lease, checks the expected generation and head,
+compares both views, and rechecks the source. One write-once record selects
+the build. The probe must never launch work. The selector cannot make an
+unsafe adapter safe or detect deletion of the last record without an external
+receipt. Keep the printed receipt and protect the directory like the journal.
