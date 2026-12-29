@@ -5,9 +5,37 @@ drain calls and stop the driver. Keep its lease file. Preserve the work director
 provider state, pending inputs, reports and any files on temporary mounts.
 Keep both builds available by content digest.
 
-Run the check with your trusted local adapter and the generation from its status.
+This small rehearsal uses two readers of the same synthetic checkpoint. Run
+it in an empty directory. For a service, substitute the real job, trusted
+adapter, build digests, paused receipt and generation from its status. The
+service probe must actually verify the evidence described below.
+
+```python
+# example.py
+from cluster_arc.records import digest
+from cluster_arc.switch import Builds
+
+
+def builds(job):
+    def probe(build):
+        assert build in (digest("first"), digest("second"))
+        return dict(build=build, paused=True, settled=True, head=digest("pause"),
+                    job=digest("example"), roles=digest(["author"]), work=digest("tree"),
+                    pending=digest([]), messages=digest([]), artifacts=digest([]))
+
+    return Builds(job / "history", job / "owner.lock", digest("first"), probe)
+```
 
 ```sh
+job=sample
+adapter=example.py
+mkdir -m 700 "$job" "$job/history"
+(umask 077 && touch "$job/owner.lock")
+pin() { python3 -c 'import sys; from cluster_arc.records import digest; print(digest(sys.argv[1]))' "$1"; }
+current=$(pin first)
+candidate=$(pin second)
+generation=0
+paused_receipt=$(pin pause)
 python3 -m cluster_arc.switch "$job" --site "$adapter" \
   --source "$current" --target "$candidate" --generation "$generation" \
   --expect "$paused_receipt"
