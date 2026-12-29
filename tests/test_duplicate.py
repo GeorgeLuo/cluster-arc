@@ -383,6 +383,17 @@ class Duplication(unittest.TestCase):
         self.assertEqual(child.s, child.db.replay())
         child.record("pause")
         self.assertRaises(Hold, invoke)
+        options = parse(["recover", str(self.dest), "--head", child.s["receipt"], "--keep-paused",
+                         "--site", str(module), "--check", "--release", data["release"]])
+        self.assertRaisesRegex(Hold, "pause-preserving", run, options)
+        paused = self.base / "paused.py"
+        put(paused, b"def recover_paused(root, head, release, role, *, check): return role\n")
+        options.site = paused
+        self.assertEqual(run(options), "writer")
+        self.assertTrue(child.db.replay()["paused"])
+        child.record("resume")
+        options.head = child.s["receipt"]
+        self.assertRaises(Hold, run, options)
         self.assertEqual(1, len(self.site.activated))
 
     def test_recovery_rejects_a_controller_stall(self):

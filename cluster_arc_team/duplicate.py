@@ -242,19 +242,19 @@ def duplicate(source, destination, carry, goal, site, *, approval=None, inquiry=
     return dict(job=root.name, path=str(root), carried=selected, **launch, submitted=True)
 
 
-def stalled_worker(state, head):
+def stalled_worker(state, head, *, keep_paused=False):
     """A single delivery may need reconciliation. This never retries the request."""
     pin(head)
     require(state["receipt"] == head and state.get("origin") and state["phase"] == "work"
-            and not state["paused"] and not state["fault"] and not state["capacity"]
-            and len(state["active"]) == 1, "Expected one held worker in an open duplicate")
+            and state["paused"] is keep_paused and not state["fault"] and not state["capacity"]
+            and len(state["active"]) == 1, "Wrong pause state or ambiguous interruption")
     role, turn = next(iter(state["active"].items()))
     require(role not in CONTROLLERS and turn["status"] in ("running", "acknowledged")
             and set(state["stalls"]) == {turn["id"]}, "No unique held worker")
     return role
 
 
-def recover(root, head, release, site, *, check):
+def recover(root, head, release, site, *, check, keep_paused=False):
     """Route a pinned interruption to a trusted site with no new work request."""
     root = Path(root).absolute()
     pin(release)
@@ -262,8 +262,21 @@ def recover(root, head, release, site, *, check):
             "Wrong installed team release")
     with closing(Rounds(root / "run/rounds.sqlite", release, readonly=True)) as db:
         state = db.replay()
-        role = stalled_worker(state, head)
+        role = stalled_worker(state, head, keep_paused=keep_paused)
     require(state["origin"]["plan"] == digest(load(root / "lineage.json")), "Wrong team plan")
+    if keep_paused:
+        handler = getattr(site, "recover_paused", None)
+        require(callable(handler), "No pause-preserving repair installed")
+        result = handler(root, head, release, role, check=check)
+        current = _package(root / "kit", "release.json")
+        with closing(Rounds(root / "run/rounds.sqlite", current, readonly=True)) as db:
+            after = db.replay()
+            require(after["paused"] and after["turns"] == state["turns"] and
+                    after["origin"] == state["origin"] and
+                    all(row["kind"] in {"upgrade", "acknowledge", "reconcile"}
+                        for row, _ in db.events() if row["seq"] > state["seq"]),
+                    "Pause changed during maintenance")
+        return result
     return site.recover(root, head, release, role, check=check)
 
 
@@ -280,7 +293,8 @@ def command(args):
         site = importlib.util.module_from_spec(info)
         info.loader.exec_module(site)
         if getattr(args, "op", None) == "recover":
-            return recover(args.root, args.head, args.release, site, check=args.check)
+            return recover(args.root, args.head, args.release, site, check=args.check,
+                           keep_paused=args.keep_paused)
         goal = read(args.goal.absolute(), 65536)
         return duplicate(args.source, args.name, args.carry, goal, site,
                          approval=args.approval, inquiry=args.inquiry)

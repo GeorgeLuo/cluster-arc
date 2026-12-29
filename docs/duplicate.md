@@ -122,5 +122,11 @@ Preserve the old kit and the hold. Record adapter changes with a paused
 upgrade and use the journal reconciliation transition for the actual
 delivery. Resume only a pause the repair owns. An interrupted assignment
 remains an interrupted assignment. Only the coordinator can issue further
-work. A changed head, operator pause, task fault, capacity boundary,
-approval or competing owner must prevent recovery.
+work. A changed head, task fault, capacity boundary, approval or competing
+owner must prevent recovery.
+
+An operator pause blocks ordinary recovery. If a site supports repairs
+while paused, use the new paused head and `--keep-paused`. This selects
+a separate `recover_paused` method with the same arguments. It can only
+upgrade the kit and reconcile the existing return. It must verify the
+original pause and leave admission closed. Only the operator can resume.

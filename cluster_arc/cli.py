@@ -24,6 +24,8 @@ def parse(args):
     action.add_argument("--head", required=True, help="expected stalled journal receipt")
     action.add_argument("--release", required=True, help="expected installed release digest")
     action.add_argument("--check", action="store_true", help="only verify evidence and eligibility")
+    action.add_argument("--keep-paused", action="store_true",
+                        help="require an existing operator pause and leave admission closed")
     ask.options(choices.add_parser("ask", allow_abbrev=False,
                                    help="address a retained member without advancing a workflow"))
     for op in ("init", "status", "history", "step", "run", "pause", "drain", "resume",
