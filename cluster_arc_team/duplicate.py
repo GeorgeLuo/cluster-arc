@@ -77,9 +77,8 @@ class Source:
     reports: dict
 
 
-@contextmanager
-def approved(root, approval=None, inquiry=None):
-    """Hold shared, non-creating locks only while pinning and copying the source."""
+def workflow(root, approval):
+    """Check the installed team and its terminal bindings without requiring inquiries."""
     require(root.resolve() == root and root.is_dir(), "Use the actual team directory")
     name(root.name)
     kit = (root / "arc").resolve().parent
@@ -90,6 +89,13 @@ def approved(root, approval=None, inquiry=None):
     members = roster(state)
     require(all(role in members for role in ("arbiter", "lead")), "Incomplete source roster")
     require(approval is None or approval == state["receipt"], "Source approval changed")
+    return kit, release, state, members
+
+
+@contextmanager
+def approved(root, approval=None, inquiry=None):
+    """Hold shared, non-creating locks only while pinning and copying the source."""
+    kit, release, state, members = workflow(root, approval)
     base = root / "inquiry"
     channel_release = _package(base / "kit", "manifest.json")
     require(load(base / "seal.json")["release"] == channel_release, "Wrong inquiry release")
@@ -120,14 +126,7 @@ def approved(root, approval=None, inquiry=None):
                 "Source changed during duplication")
 
 
-def plan(src, destination, carry, goal, continuations, visible):
-    """All inputs to the logical job ID are independent of launch time."""
-    name(destination)
-    require(type(goal) is bytes and b"\x00" not in goal, "Bad goal")
-    try:
-        text(goal.decode("utf-8"), 65536)
-    except UnicodeError as exc:
-        raise Hold("Use a UTF-8 goal") from exc
+def verify_continuations(src, carry, continuations):
     members = src.history["members"]
     require(set(carry) == set(continuations) and len(set(carry)) == len(carry)
             and set(carry) <= members.keys(), "Wrong member selection")
@@ -146,6 +145,19 @@ def plan(src, destination, carry, goal, continuations, visible):
         require(type(evidence["offset"]) is int and evidence["offset"] > 0, "Missing history boundary")
         selected[role] = dict(conversation=evidence, answer=prior["output"] if prior else None,
                               request=prior["request"] if prior else None)
+    return selected
+
+
+def plan(src, destination, carry, goal, continuations, visible):
+    """All inputs to the logical job ID are independent of launch time."""
+    name(destination)
+    require(type(goal) is bytes and b"\x00" not in goal, "Bad goal")
+    try:
+        text(goal.decode("utf-8"), 65536)
+    except UnicodeError as exc:
+        raise Hold("Use a UTF-8 goal") from exc
+    members = src.history["members"]
+    selected = verify_continuations(src, carry, continuations)
     return dict(version=1, name=destination, goal=sha(goal), source=src.root.name,
                 approval=src.state["receipt"], release=src.release, team=src.state["run"],
                 inquiry=src.history["receipt"], channel=src.channel.release,
@@ -292,6 +304,9 @@ def command(args):
         require(info and info.loader, "Missing host adapter")
         site = importlib.util.module_from_spec(info)
         info.loader.exec_module(site)
+        if getattr(args, "op", None) == "finish-inquiry":
+            from .closure import finish_inquiry
+            return finish_inquiry(args.root, args.approval, site, check=args.check)
         if getattr(args, "op", None) == "retry":
             from . import retry
             return retry.command(args, site)
@@ -304,6 +319,8 @@ def command(args):
     except (Hold, Pending):
         raise
     except Exception as exc:
+        if getattr(args, "op", None) == "finish-inquiry":
+            raise Hold("Inquiry setup incomplete. Check the existing team before proceeding.") from exc
         if getattr(args, "op", None) == "retry":
             raise Hold("Retry incomplete. Inspect the team before any further action.") from exc
         if getattr(args, "op", None) == "recover":

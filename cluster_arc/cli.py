@@ -19,6 +19,12 @@ def parse(args):
                                           help="transfer and operate one retained member"))
     duplicate.options(choices.add_parser("duplicate", allow_abbrev=False,
                                          help="create a named team from an approved source"))
+    action = choices.add_parser("finish-inquiry", allow_abbrev=False,
+                                help="finish passive member setup after an approved workflow")
+    action.add_argument("root", type=Path)
+    action.add_argument("--site", required=True, type=Path, help="trusted local deployment adapter")
+    action.add_argument("--approval", required=True, help="exact terminal approval receipt")
+    action.add_argument("--check", action="store_true", help="verify without publishing a channel")
     action = choices.add_parser("retry", allow_abbrev=False,
                                 help="retry an interrupted worker from its original input")
     action.add_argument("root", type=Path)
@@ -64,7 +70,7 @@ def parse(args):
 
 def run(args):
     op = args.op
-    if op in ("duplicate", "recover", "retry"):
+    if op in ("duplicate", "recover", "retry", "finish-inquiry"):
         return duplicate.command(args)
     if op == "example":
         return example()

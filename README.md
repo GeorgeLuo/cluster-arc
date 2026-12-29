@@ -25,6 +25,8 @@ when the host can prove the attempt never executed the assignment.
 [Ask any retained member](docs/inquiries.md) with
 `cluster-arc ask TEAM ROLE < question.txt`. Follow-ups continue that member's
 conversation. Reconnect by request ID while the approved workflow stays closed.
+If setup stopped after approval, [finish the passive channel](docs/inquiries.md#finish-interrupted-setup-after-approval)
+without restarting the team.
 
 [Transfer a single retained member](docs/single.md) to a named owner at a
 committed checkpoint. Keep the existing inbox, verify one acknowledgment

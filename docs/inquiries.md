@@ -59,6 +59,45 @@ cluster-arc ask TEAM --verify
   operation, 3 a busy conversation or pending immediate read. Ctrl-C detaches
   the waiter. The stored answer remains available by ID.
 
+## Finish interrupted setup after approval
+
+For a duplicated review team whose workflow already has independent approval
+but whose passive channel was interrupted, use the exact terminal receipt and
+the trusted deployment adapter. Run from the matching checkout.
+
+~~~sh
+python3 -BS -m cluster_arc finish-inquiry TEAM --approval RECEIPT --site ADAPTER --check
+python3 -BS -m cluster_arc finish-inquiry TEAM --approval RECEIPT --site ADAPTER
+python3 -BS -m cluster_arc ask TEAM --members
+python3 -BS -m cluster_arc ask TEAM --verify
+~~~
+
+`--check` verifies eligibility without publication. On a missing channel the
+adapter rehearses the copy in disposable storage. Once ready, the check also
+validates every retained conversation through the duplication reader. A repeat
+on a ready team reports `published=false`. Neither command sends a question,
+restarts the workflow, creates a team or activates a role.
+
+The command takes the existing driver and operation locks without waiting,
+checks the issued kit, approval, input manifest and work snapshot, and publishes
+`run/closed.json` last. A verified unused seal can be adopted if publication
+was interrupted. Conflicting markers, unsealed inquiry ledgers and uncertain
+identities require investigation. Keep their files intact. A busy owner
+returns exit 3.
+
+The trusted adapter's `check_closure` validates the idle deployment and
+returns the verified visible history. Its `prepare_channel` builds isolated
+copies, checks the actual native bindings and preserves any partial setup.
+On installation call the supplied `protect(candidate)` before moving the
+complete directory into place. The command holds the same member locks
+through publication. A check must leave the team unchanged.
+Use `cluster_arc_team.sqlite_copy.snapshots` inside the owner lock to recover
+settled SQLite indexes before filtering by member. It copies the database and
+WAL together, lets SQLite verify and checkpoint the private copy, and checks
+the committed frame boundary and index integrity. Keep the originals and
+sidecars unchanged. Publish only after successful context exit. The adapter's
+ordinary `inspect_source` verifies the sealed result before admission.
+
 ## Host integration
 
 The generic CLI uses a local Unix sequential-packet socket and a private
