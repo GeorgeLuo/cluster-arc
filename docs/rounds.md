@@ -101,3 +101,45 @@ empty output file, elapsed time or the absence of a local process.
 
 See [the replay tests](../tests/test_rounds.py) for complete event payloads,
 correction, follow-up, rejection, late returns and interruption examples.
+
+## Retry a worker turn
+
+On a team with the retry adapter installed, check the worker by role and
+then retry it once. The team driver runs the original request.
+
+~~~sh
+./arc retry writer --check
+./arc retry writer
+./arc verify
+~~~
+
+The standalone form is `cluster-arc retry TEAM ROLE --site ADAPTER`.
+Both forms take an optional `--head RECEIPT` to pin the current journal.
+If the operator paused for this repair, supply `--pause PAUSE_RECEIPT`
+on both commands. This selects the exact pause to release, even if a
+maintenance upgrade has advanced the head. Never resume first. A site
+that needs a paused upgrade can implement `--install` on the standalone
+form. Pin both receipts for installation. It leaves the pause in place,
+so recheck the new head before triggering the retry.
+
+Only a fresh worker's first turn is eligible, after its coordinator yields.
+The adapter must prove the previous attempt ended before any task actions,
+the work is unchanged, no result reached a decision maker, and the actual
+execution dependencies are available. Supported cases are a sole stalled
+attempt before acknowledgment or a still-paused, unread reconciled return.
+Task stops, ambiguous effects, previously retained workers, intervening
+instructions and provider holds require separate handling.
+
+The trusted site implements `retry(root, role, *, head, pause, check, install)`.
+With the admission lock held, recheck the head and evidence and use
+`cluster_arc_team.retry.preview` to validate the proposed event. A check
+only inspects. Preserve all failed evidence separately, remove it from
+reports and conversation inputs, and reserve an exact copy of the request.
+Append one `retry` event to supersede the old attempt, reserve its replacement
+and consume only the specified pause. Keep the role, profile, authorizing
+assignment, receipt code, logical turn number and round. Use a new attempt
+ticket and the original clean conversation boundary. No decision is due
+until the replacement returns. Only its result can enter reports or a join.
+
+After a disconnect, inspect the journal. A claimed or running replacement
+already owns the turn. Never resubmit an uncertain request.

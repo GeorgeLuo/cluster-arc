@@ -292,6 +292,9 @@ def command(args):
         require(info and info.loader, "Missing host adapter")
         site = importlib.util.module_from_spec(info)
         info.loader.exec_module(site)
+        if getattr(args, "op", None) == "retry":
+            from . import retry
+            return retry.command(args, site)
         if getattr(args, "op", None) == "recover":
             return recover(args.root, args.head, args.release, site, check=args.check,
                            keep_paused=args.keep_paused)
@@ -301,6 +304,8 @@ def command(args):
     except (Hold, Pending):
         raise
     except Exception as exc:
+        if getattr(args, "op", None) == "retry":
+            raise Hold("Retry incomplete. Inspect the team before any further action.") from exc
         if getattr(args, "op", None) == "recover":
             raise Hold("Recovery incomplete. Inspect the existing team before further action.") from exc
         raise Hold("Duplication incomplete. Inspect the reserved name before any further action.") from exc

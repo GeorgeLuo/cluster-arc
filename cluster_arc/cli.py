@@ -8,7 +8,7 @@ import sys
 from .plan import example
 from .records import Hold, Pending, canonical, load, read
 from .runtime import initialize, open_run
-from cluster_arc_team import ask, duplicate
+from cluster_arc_team import ask, duplicate, retry
 
 
 def parse(args):
@@ -17,6 +17,12 @@ def parse(args):
     choices.add_parser("example", help="print a sample plan")
     duplicate.options(choices.add_parser("duplicate", allow_abbrev=False,
                                          help="create a named team from an approved source"))
+    action = choices.add_parser("retry", allow_abbrev=False,
+                                help="retry an interrupted worker from its original input")
+    action.add_argument("root", type=Path)
+    retry.options(action)
+    action.add_argument("--site", required=True, type=Path, help="trusted team adapter")
+    action.add_argument("--install", action="store_true", help="install support while paused, without retrying")
     action = choices.add_parser("recover", allow_abbrev=False,
                                 help="check or reconcile a held worker in a named team")
     action.add_argument("root", type=Path)
@@ -56,7 +62,7 @@ def parse(args):
 
 def run(args):
     op = args.op
-    if op in ("duplicate", "recover"):
+    if op in ("duplicate", "recover", "retry"):
         return duplicate.command(args)
     if op == "example":
         return example()

@@ -19,6 +19,9 @@ and reviewer, verified handoffs, corrective rounds and shared capacity holds.
 [Duplicate an approved team](docs/duplicate.md) with a new name and goal.
 Repeat `--carry ROLE` for each conversation to continue. Other roles start fresh.
 
+[Retry an interrupted worker](docs/rounds.md#retry-a-worker-turn) by role
+when the host can prove the attempt never executed the assignment.
+
 [Ask any retained member](docs/inquiries.md) with
 `cluster-arc ask TEAM ROLE < question.txt`. Follow-ups continue that member's
 conversation. Reconnect by request ID while the approved workflow stays closed.

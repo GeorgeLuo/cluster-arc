@@ -145,6 +145,8 @@ def _claim(s, d):
 
 def _bind(s, role, session):
     pin(session)
+    require(all(previous["session"] != session for previous in s.get("superseded", {}).values()),
+            "Cannot bind a discarded conversation")
     if "origin" in s:
         inherited = session_for(s, role)
         require(session == inherited if inherited else session not in s["origin"]["members"].values(),
@@ -202,6 +204,62 @@ def _deliver(s, d):
                     stops=s["stops"] + [entry])
 
 
+def retry_target(s, role):
+    """Identify one unread, first worker turn. A site must also prove zero effects."""
+    name(role)
+    require(role not in CONTROLLERS and s["phase"] == "work" and not s["fault"]
+            and not s["capacity"] and not s["joined"], "No open worker turn")
+    lead = s["latest"].get("lead")
+    require(lead and lead["action"] == "yield" and lead["round"] == s["round"],
+            "Coordinator has not yielded")
+    if s["active"]:
+        a = s["active"].get(role)
+        require(a and len(s["active"]) == 1 and set(s["stalls"]) == {a["id"]}
+                and a["status"] in ("claimed", "running") and not a["session"]
+                and role not in s["reports"], "No sole unacknowledged hold")
+    else:
+        a = s["latest"].get(role)
+        require(s["paused"] and not s["stalls"] and a and a.get("reconciled")
+                and a["action"] == "return" and s["reports"].get(role) == a["report"],
+                "No paused reconciled return")
+    require(a["number"] == s["turns"][role] == 1 and a["after"] is None
+            and a["by"] == lead["id"] and a["round"] == s["round"]
+            and a["basis"] == s["dispatches"][-1]["report"]
+            and role not in s.get("origin", {}).get("carry", []),
+            "No clean pre-turn boundary")
+    return a
+
+
+def _retry(s, d):
+    fields(d, ("role", "id", "replaces", "request", "evidence", "discarded", "pause"))
+    _pins(d, "id", "replaces", "request", "evidence")
+    role = d["role"]
+    a = retry_target(s, role)
+    require(d["id"] == ticket(s, role) and d["replaces"] == a["id"] and
+            d["request"] == a["request"] and (d["pause"] is not None) == s["paused"],
+            "Wrong retry boundary")
+    if d["pause"] is not None:
+        pin(d["pause"])
+    discarded = d["discarded"]
+    if discarded is None:
+        require(a["status"] == "claimed", "Missing discarded session")
+    else:
+        require(a["status"] != "claimed" and a["session"] in (None, discarded),
+                "Wrong discarded session")
+        _bind(s, role, discarded)
+    previous = dict(session=discarded, role=role, evidence=d["evidence"], replacement=d["id"])
+    clean = {k: a[k] for k in ("role", "request", "basis", "by", "after", "number", "round")}
+    clean.update(id=d["id"], logical=a.get("logical", a["id"]), status="claimed",
+                 session=None, assigned=False)
+    # Reserve the replacement before opening admission. No controller can be
+    # due between supersession and the new worker's return.
+    state = s | dict(active={role: clean}, stalls={}, paused=False,
+                     superseded={**s.get("superseded", {}), a["id"]: previous})
+    for key in ("reports", "latest", "sessions"):
+        state[key] = {k: v for k, v in s[key].items() if k != role}
+    return state
+
+
 class RoundRules:
     def transition(self, s, kind, d):
         require(type(d) is dict, "Event object required")
@@ -230,6 +288,8 @@ class RoundRules:
             return s | dict(notes=s["notes"] + [d])
         if kind == "claim":
             return _claim(s, d)
+        if kind == "retry":
+            return _retry(s, d)
         if kind == "started":
             _open(s)
             fields(d, ("role", "id", "launch", "profile"))
@@ -271,7 +331,10 @@ class RoundRules:
                     s["stalls"].get(entry.get("id")) == d["held"],
                     "No matching paused hold")
             remaining = {k: v for k, v in s["stalls"].items() if k != entry["id"]}
-            return _deliver(s | dict(stalls=remaining), entry)
+            result = _deliver(s | dict(stalls=remaining), entry)
+            if entry["role"] not in CONTROLLERS:
+                result["latest"][entry["role"]]["reconciled"] = d["held"]
+            return result
         if kind == "defer":
             fields(d, ("role", "id", "evidence", "detected", "started", "reset"))
             require(d["role"] in CONTROLLERS and d["role"] == due(s)
@@ -333,11 +396,18 @@ class Rounds(Ledger):
 
     def events(self):
         expected = None
+        pause = None
         for row, receipt in super().events():
             if expected is None:
                 expected = row["release"]
                 pin(expected)
             require(row["release"] == expected and digest(row) == receipt, "Release mismatch")
+            if row["kind"] == "pause":
+                pause = receipt
+            if row["kind"] == "retry":
+                require(row["data"]["pause"] == pause, "Wrong retry pause receipt")
+            if row["kind"] in ("resume", "retry"):
+                pause = None
             if row["kind"] == "upgrade":
                 require(row["data"]["source"] == expected, "Missing predecessor")
                 expected = row["data"]["target"]
@@ -345,8 +415,32 @@ class Rounds(Ledger):
             yield row, receipt
         require(expected in (None, self.release), "Different installed release")
 
+    def retry_boundary(self, head, role, pause):
+        """Fence both an operator pause and any intervening decision or steering."""
+        state = self.replay()
+        require(state["receipt"] == head, "Journal advanced")
+        attempt = retry_target(state, role)
+        current, held = None, False
+        for row, receipt in self.events():
+            kind, data = row["kind"], row["data"]
+            if kind == "pause":
+                current = receipt
+            if kind in ("resume", "retry"):
+                current = None
+            if held:
+                require(kind in ("pause", "upgrade", "acknowledge", "reconcile") or
+                        (kind == "deliver" and data["id"] == attempt["by"] and data["action"] == "yield"),
+                        "Intervening control or work after interruption")
+            if kind == "stall" and data["id"] == attempt["id"]:
+                held = True
+        require(held and current == pause and state["paused"] == (pause is not None),
+                "Specify the exact current pause receipt")
+        return attempt
+
     def record(self, kind, data, release, *, expected=None):
         require(release == self.release, "Release mismatch")
+        if kind == "retry":
+            self.retry_boundary(expected, data.get("role"), data.get("pause"))
         if kind == "upgrade":
             require(data.get("source") == release, "Wrong predecessor")
         if kind != "initialize":

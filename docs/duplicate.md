@@ -103,6 +103,10 @@ private. A changed, ambiguous or incomplete boundary requires a hold.
 
 ## Held worker recovery
 
+For a first turn that never executed, see [retry a worker turn](rounds.md#retry-a-worker-turn).
+That operation keeps an interruption entirely out of the decision process.
+Use the recovery path below when the goal is to deliver a verified return.
+
 An installation can provide a trusted recovery adapter for a specific,
 independently verifiable interruption. Check the existing name and both
 pins before doing anything that could resume it.

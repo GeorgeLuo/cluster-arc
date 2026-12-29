@@ -4,14 +4,17 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from cluster_arc.records import Hold, digest
+from cluster_arc import cli
+from cluster_arc.records import Hold, canonical, digest
+from cluster_arc_team.retry import preview
 from cluster_arc_team.rounds import Rounds, due, reset_at, ticket
 
 
 class ReviewTest(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.path = Path(tmp) / "journal"
+        self.path = Path(tmp) / "run/rounds.sqlite"
+        self.path.parent.mkdir()
         self.release = digest("release")
         self.log = self.enterContext(closing(Rounds(self.path, self.release, create=True)))
         self.profiles = {k: dict(model=k, effort=None) for k in ("arbiter", "lead", "worker")}
@@ -281,3 +284,160 @@ class ReviewTest(unittest.TestCase):
         self.assertRaises(FileExistsError, Rounds, self.path, self.release, create=True)
         self.log.db.execute("update events set raw=x'00' where seq=1")
         self.assertRaises(Hold, self.log.replay)
+
+    def interruption(self, *, returned=False, before_start=False):
+        lead = self.work()
+        worker = (self.claim if before_start else self.start)("writer")
+        self.done(lead, "yield")
+        self.event("stall", **worker, evidence=digest("held"))
+        pause = None
+        if returned:
+            pause = self.event("pause")["receipt"]
+            self.accept(worker)
+            active = self.s["active"]["writer"]
+            entry = dict(**worker, action="return", request=active["request"], exit=0,
+                         session=active["session"], verified=True, evidence=digest("checked"),
+                         report=digest("interruption"), snapshot=self.s["snapshot"], join=None)
+            self.event("reconcile", delivery=entry, held=digest("held"), evidence=digest("review"))
+        return pause
+
+    def retry_data(self, pause=None, role="writer", *, before_start=False):
+        return preview(self.log, self.s, role, pause, evidence=digest("verified absent effects"),
+                       discarded=None if before_start else digest(["session", role]))
+
+    def test_retry_supersedes_before_any_decision(self):
+        pause = self.interruption(returned=True)
+        before = list(self.log.events())
+        old = self.s["latest"]["writer"]
+        self.assertRaises(Hold, self.retry_data)
+        self.assertRaises(Hold, self.retry_data, digest("other"))
+        retry = self.retry_data(pause)
+        for key in ("request", "replaces", "id", "pause", "discarded"):
+            self.assertRaises(Hold, self.event, "retry", **(retry | {key: digest("wrong")}))
+        self.event("retry", **retry)
+        current = self.s["active"]["writer"]
+        self.assertNotEqual(current["id"], old["id"])
+        self.assertEqual(current["logical"], old["id"])
+        for key in ("request", "basis", "by", "after", "number", "round"):
+            self.assertEqual(current[key], old[key])
+        self.assertEqual(self.s["turns"]["writer"], 1)
+        self.assertFalse(self.s["reports"] or self.s["paused"])
+        self.assertNotIn("writer", self.s["latest"])
+        self.assertNotIn("writer", self.s["sessions"])
+        self.assertIsNone(due(self.s))
+        self.assertRaises(Hold, self.claim, "lead")
+        self.assertRaises(Hold, self.event, "retry", **retry)
+        self.assertEqual(list(self.log.events())[:-1], before)
+        who = dict(role="writer", id=current["id"])
+        self.assertRaises(Hold, self.event, "started", **who, launch=digest("start"),
+                          profile=self.profiles["lead"])
+        self.event("started", **who, launch=digest("start"), profile=self.profiles["worker"])
+        self.assertRaises(Hold, self.accept, dict(role="writer", id=old["id"]))
+        self.assertRaises(Hold, self.accept, who)
+        self.accept(who, session=digest("clean"))
+        self.done(who, "return", report=digest("actual result"))
+        self.assertEqual(self.s["reports"], {"writer": digest("actual result")})
+        self.assertEqual(due(self.s), "lead")
+        lead = self.turn("lead")
+        self.assertRaises(Hold, self.event, "join", **lead, snapshot=self.s["snapshot"],
+                          reports={"writer": old["report"]})
+        self.join(lead, self.s["snapshot"])
+        self.done(lead, "candidate")
+        self.done(self.turn("arbiter"), "approve")
+        self.replay()
+
+    def test_cli_binds_head_and_pause_and_verifies_site_reservation(self):
+        pause = self.interruption(returned=True)
+        root = self.path.parent.parent
+        (root / "kit").mkdir()
+        (root / "kit/release.json").write_bytes(canonical("release"))
+        site = root / "site.py"
+        site.write_text("def retry(*args, **kwargs): return True\n")
+        site.chmod(0o600)
+        head = self.s["receipt"]
+        args = ["retry", str(root), "writer", "--site", str(site), "--head", head]
+        self.assertRaises(Hold, cli.run, cli.parse(args + ["--check"]))
+        args.extend(["--pause", pause])
+        self.assertRaises(Hold, cli.run, cli.parse(args + ["--install"]))
+        self.assertRaises(Hold, cli.run, cli.parse(args))
+        site.write_text("""
+from contextlib import closing
+from cluster_arc.records import digest, hashfile
+from cluster_arc_team.retry import preview
+from cluster_arc_team.rounds import Rounds
+
+def retry(root, role, *, head, pause, check, install):
+    release = hashfile(root / 'kit/release.json')
+    with closing(Rounds(root / 'run/rounds.sqlite', release, readonly=check)) as db:
+        data = preview(db, db.replay(), role, pause, discarded=digest(['session', role]),
+                       evidence=digest('fixture'))
+        if not check:
+            db.append(head, 'retry', **data)
+        return data['id']
+""")
+        expected = ticket(self.s, "writer")
+        self.assertEqual(cli.run(cli.parse(args + ["--check"])), expected)
+        self.replay()
+        self.assertEqual(cli.run(cli.parse(args)), expected)
+        self.assertRaises(Hold, cli.run, cli.parse(args))
+        self.assertEqual(self.log.replay()["active"]["writer"]["id"], expected)
+
+    def test_direct_retry_requires_no_report_or_controller_cycle(self):
+        self.interruption()
+        self.assertRaises(Hold, self.retry_data, None, "lead")
+        self.assertRaises(Hold, self.retry_data, None, "arbiter")
+        self.assertRaises(Hold, self.retry_data, None, "missing")
+        old = self.s["active"]["writer"]
+        self.event("retry", **self.retry_data())
+        self.assertEqual(self.s["active"]["writer"]["logical"], old["id"])
+        self.assertFalse(self.s["stalls"] or self.s["reports"])
+        self.assertEqual(self.s["turns"], dict(arbiter=1, lead=1, writer=1))
+        self.assertIsNone(due(self.s))
+        self.replay()
+
+    def test_prelaunch_retry_and_later_pause(self):
+        self.interruption(before_start=True)
+        self.assertRaises(Hold, self.retry_data)
+        attempt = self.retry_data(before_start=True)
+        self.event("retry", **attempt)
+        self.event("pause")
+        self.assertRaises(Hold, self.event, "started", role="writer", id=attempt["id"],
+                          launch=digest("start"), profile=self.profiles["worker"])
+        self.assertTrue(self.s["paused"])
+        self.replay()
+
+    def test_retry_cannot_release_another_pause_or_ignore_steering(self):
+        pause = self.interruption(returned=True)
+        self.event("resume")
+        self.event("pause")
+        self.assertRaises(Hold, self.retry_data, pause)
+        self.assertRaises(Hold, self.retry_data, self.s["receipt"])
+        self.replay()
+
+    def test_new_control_invalidates_retry(self):
+        pause = self.interruption(returned=True)
+        args = self.retry_data(pause)
+        self.event("note", role="lead", by=None, message=digest("direction"))
+        self.assertRaises(Hold, self.retry_data, pause)
+        self.assertRaises(Hold, self.event, "retry", **args)
+        self.replay()
+
+    def test_live_or_ordinary_return_ineligible_even_if_paused(self):
+        lead = self.work()
+        worker = self.turn("writer")
+        self.done(lead, "yield")
+        self.assertRaises(Hold, self.retry_data)
+        self.done(worker, "return")
+        pause = self.event("pause")["receipt"]
+        self.assertRaises(Hold, self.retry_data, pause)
+        self.replay()
+
+    def test_no_retry_after_worker_acknowledgement_or_fault(self):
+        lead = self.work()
+        worker = self.turn("writer")
+        self.done(lead, "yield")
+        self.event("stall", **worker, evidence=digest("unknown"))
+        self.assertRaises(Hold, self.retry_data)
+        self.event("fault", **worker, evidence=digest("task stop"))
+        self.assertRaises(Hold, self.retry_data)
+        self.replay()
