@@ -1,128 +1,137 @@
-# Persistent teams
+# Review teams
 
-Use `cluster_arc_team.team.Team` for one persistent coordinator with named
-workers. Each call commits a single control or observation in a local SQLite
-journal. The caller owns authentication, exclusive custody of the working
-directory, transport, original evidence, and the decision to halt or finish.
-The library never runs a program, chooses a task, or schedules a retry.
+A team turns a goal into approved work.
 
-## Open and claim
+```text
+goal ─> arbiter ──dispatch──> lead ──tasks──> workers
+           ^                    ^                │
+           │                    └────reports─────┘
+           └──candidate or stop─┘
+```
 
-Use a new directory under a private parent. Supply a stable release digest.
-This example creates a request and claims it without launching anything.
+1. The **arbiter** reads the goal and writes a dispatch, the assignment for one
+   round.
+2. The **lead** splits it into tasks for named workers. Workers run in parallel
+   and share one working directory. The lead continues when all have returned. It
+   can assign more, propose the result as a candidate, or stop.
+3. A **worker** does one task and reports. If the task cannot be done as asked it
+   stops, which closes the round for everyone.
+4. The arbiter judges the candidate or the stop against the files. Only a
+   candidate can be approved. Otherwise the arbiter writes the next dispatch.
 
-~~~python
-from pathlib import Path
-from tempfile import TemporaryDirectory
+Each role has its own conversation and keeps it across rounds.
 
-from cluster_arc.records import digest
-from cluster_arc_team.team import Team
+## Create one
 
-profile = dict(model="example", effort=None, limit_mib=None, instructions="sample")
-plan = dict(common="sample contract", lead=profile, worker=profile,
-            minimum_workers=1, checks=["review"], recoveries=[])
-release = digest("example release")
-with TemporaryDirectory() as directory:
-    root = Path(directory) / "team"
-    team = Team.create(root, release, plan, "example task")
-    state = team.state()
-    lead = state["latest"]["lead"]
-    head, claim, request = team.claim(state["receipt"], "lead", lead["id"], lead["request"])
-    print(Team(root, release).status()["roles"]["lead"]["status"])
-~~~
+```sh
+cluster-arc example team > plan.json
+echo "Write poem.txt, four lines about the sea." > goal.md
+mkdir material && echo "Use plain words." > material/style.md
+cluster-arc create poem --plan plan.json --goal goal.md --inputs material --adapter demo
+cluster-arc run poem
+```
 
-Use `Team(root, release, reader=reader)` to reopen an existing team. A
-missing or changed journal, a different release or an existing directory
-on creation puts the operation on hold. Protect the directory from other
-writers and retain the last verified receipt independently to detect
-rollback of the entire store.
+`--inputs` copies a directory that everyone may read. It is checked for changes
+whenever a driver starts. The team works in `poem/work`. Use `--work DIR` to let
+it work in an existing directory such as a checkout.
 
-`state()` returns private replay state. `history()` returns the verified
-event and receipt pairs. `status()` omits task text, reports and session
-handles. Every transition requires the last verified receipt. The receipt
-fences concurrent writers. It does not authenticate them.
+The plan describes the three roles.
 
-Only the winner of `claim` receives launch permission, with the new head,
-claim digest and canonical request bytes. These bytes are in the same
-format as a file adapter request. Verify the request digest, check for a
-subsequent stop under the host's dispatch lock, then launch once. A lost
-acknowledgment leaves a claim that needs reconciliation. Never infer that
-a missing process or output makes the ticket available again.
+```json
+{
+  "kind": "team",
+  "roles": {
+    "arbiter": {"profile": {"model": "example-reviewer"},
+                "instructions": "Hold the work to the goal. Ask for evidence, not claims."},
+    "lead": {"profile": {"model": "example-planner"}},
+    "worker": {"profile": {"model": "example-builder"}, "backup": {"model": "example-spare"}}
+  },
+  "parallel": 4,
+  "window": 18000,
+  "max_turns": 60,
+  "ignore": [".git", "node_modules"]
+}
+```
 
-## Record observations
-
-`team.record(head, kind, **fields)` returns the new private state. Refresh
-the head after each operation. Keys and hashes below come from the matching
-entry under `state["latest"][role]`. The coordinator's start digest is
-`by`. It remains stable across authorized continuations.
-
-| Kind | Required fields and effect |
+| Field | Meaning |
 | --- | --- |
-| start | role, id, claim, launch (launch evidence digest), identity. The identity has role, model, effort, limit_mib and session. Match the requested runtime and any preceding session. |
-| dispatch | by, jobs. Each member of the list has role and task. For an existing role include after equal to its last delivered result digest. The whole batch is issued atomically. Claim each ticket separately. |
-| note | by, role, id, text. Only a running recipient can receive a note. The adapter handles delivery. |
-| progress | role, id, start, checkpoint. The checkpoint is an evidence reference. |
-| return | The complete worker receipt below. A late return can be recorded after halt. |
-| join | by, results. Supply a mapping from every worker role to its latest delivered result digest. New assignments invalidate the join. |
-| finish | by, join (the current joined digest), summary, checks. The coordinator must supply nonempty text for exactly the configured checks and meet the worker minimum. |
-| pause, unpause | No fields. Temporarily gate new actions in an open team. Outstanding deliveries and progress remain recordable. |
-| halt | reason. Stops further work and preserves the stop in the journal. The host must enforce interruption of running processes. |
+| `profile` | Settings for your adapter. The harness does not interpret them, but the adapter must report that it really used them. |
+| `instructions` | Optional text at the start of each request to that role. |
+| `backup` | Optional second profile that takes over when a usage limit stops the first. |
+| `parallel` | Most workers at a time. The default is 4. |
+| `window` | Length of a usage window in seconds, used when the provider does not report a reset. |
+| `max_turns` | Stop starting turns after this many attempts. Raise it with `configure`. |
+| `ignore` | File and directory names left out of snapshots. The default is `.git` and `__pycache__`. Snapshots keep a copy of every version of a file, so leave out large files that can be built again. |
 
-A delivery receipt contains the exact role, id, request digest, claim,
-start and observed identity. Also supply boolean verified and settled
-(both true), integer exit, transport outcome (`completed` or `failed`), report
-text, output (SHA-256 of the exact UTF-8 report), transcript, diagnostics,
-artifacts (list), warnings (ordered list of digests), and usage. References
-contain location, bytes, sha256. Locations are opaque. Usage follows the
-base engine's delta or cumulative protocol. Supply a usage_note only for
-null usage. The application verifies the references and retains their bytes.
+## What makes an approval trustworthy
 
-A nonzero exit or failed transport stays failed. A complete warning-free
-delivery is collectible with `team.collect(head, role, id)`. A report with
-warnings stays held until formally admitted. A delivered report says nothing
-about whether the task passed. The library validates the presence and shape
-of the coordinator's review, leaving its substance to the coordinator.
+* The files are recorded when the lead proposes a candidate. If they change
+  before or during the review, the approval is refused.
+* A candidate needs at least one worker's report from the same round, and no
+  worker may have stopped it.
+* The arbiter, the lead and each worker must answer from their own conversations.
+  One conversation cannot fill two seats.
+* A decision only counts with the code of that turn, on a line like
+  `ARC APPROVE 1f0c9a7be254`. A line quoted from a report decides nothing.
 
-## Verify a recovered delivery
+The harness checks order and identity. Whether a report is true is for the arbiter
+to find out, so give it access to the files and ask it for evidence.
 
-The plan's recoveries field lists allowed ordered sequences of warning
-digests. An empty list disables recovery. For `team.admit(head, roles)`,
-configure a trusted, deterministic `reader(turn_id)` that independently
-parses the original retained captures. It must reject ambiguous frames,
-unexpected diagnostics and any failed, partial or inconsistent attempt.
-It returns a list of evidence objects in this exact order.
+## Steer a running team
 
-1. A started event with id, role, identity, request, claim and start.
-2. One warning event per observed warning, each with sha256.
-3. One final event with the output sha256.
-4. One completed event with verified, settled, exit, transcript,
-   diagnostics, artifacts and usage.
+```sh
+cluster-arc create steered --plan plan.json --goal goal.md --adapter demo
+echo "Prefer short words." | cluster-arc note steered lead
+cluster-arc run steered --once
+cluster-arc notes steered
+cluster-arc clear steered n1 "The dispatch says so now"
+```
 
-Use the key `event` for each event name. Never derive the reader's observations
-from the expected receipt. Only the turn identifier is passed to the reader.
-The engine compares every field, order and type to the original delivery
-and plan, admits all the named holds at one source cut or none, and requires
-the same independent evidence on future replay. Protect the reader and raw
-evidence as part of the trusted adapter. The original warnings, return and
-halt remain in history. Recovery alone permits no new work after a halt.
+A note goes into every new request for that role until you `clear` it or the role
+reports it as settled. It never interrupts a turn that is already running. `notes`
+shows whether a note is still waiting.
 
-## Resume a halted team under an amendment
+`pause` lets running turns finish and starts nothing new. `resume` goes on.
+`drain` pauses and returns when the running turns have finished. While a job is
+paused, `configure JOB plan.json` changes the plan for future turns. A role with a
+new profile starts a new conversation.
 
-1. Verify the halt, absence of unfinished workers, retained coordinator and
-   workspace. With the current head, record `authorize` with halt (the last
-   entry in stops), authority (a unique authorization document digest),
-   workspace (snapshot digest), and amendment (exact text). Record the
-   caller's authorization and snapshot outside the journal too.
-2. Recheck the workspace. Call `team.present(head, workspace)` once. It
-   durably records presentation before returning its receipt and the exact
-   UTF-8 bytes to deliver to the same coordinator. If delivery is uncertain,
-   reconcile it. A second presentation is refused.
-3. On confirmed acknowledgment, record `acknowledge` with by, workspace,
-   presentation (the receipt from step 2) and text (the SHA-256 of the
-   received bytes). Check the workspace again before recording it.
+## Take the arbiter's seat
 
-Only acknowledgment opens the next segment. Old reports and session
-bindings remain available. New packets carry the original contract and
-the amendments in order. A new join requires at least one new worker
-delivery in this segment. A further halt during uncertain presentation
-keeps the team closed for reconciliation. There is no automatic relaunch.
+Set `"arbiter": null` and the team waits for you after each round. Your dispatch
+can amend the goal, and you may edit the files before you send it.
+
+```sh
+cat > manual.json <<'EOF'
+{"kind": "team", "roles": {"arbiter": null,
+                           "lead": {"profile": {"model": "example-planner"}},
+                           "worker": {"profile": {"model": "example-builder"}}}}
+EOF
+cluster-arc create mine --plan manual.json --goal goal.md --adapter demo
+echo "Write the first two lines." | cluster-arc dispatch mine
+cluster-arc run mine
+cat mine/reports/*-lead-candidate.md
+echo "Now add two more lines." | cluster-arc dispatch mine
+cluster-arc run mine
+echo "Four good lines." | cluster-arc approve mine
+```
+
+## Start the next team
+
+```sh
+echo "Write a second poem, about the wind." > next.md
+cluster-arc duplicate poem wind --goal next.md --carry arbiter --carry writer
+cluster-arc run wind
+```
+
+The new team starts with a copy of the approved files, the same plan and the new
+goal. Members named with `--carry` continue their conversations, including any
+questions you asked them since. All others start fresh, and cannot get hold of an
+earlier conversation. The old goal, reports, messages and files are in
+`wind/inputs/ancestry/poem`.
+
+The first team does not change. Names in `ignore`, such as `.git`, are not
+copied. To carry a member your adapter has to support [`fork`](adapters.md#carry-and-take-over-conversations).
+
+A team with another plan can start with an earlier member too, or with one from a
+desk. See [Give a member a seat in another job](members.md#give-a-member-a-seat-in-another-job).

@@ -7,7 +7,7 @@ import tarfile
 import zlib
 from pathlib import PurePosixPath
 
-from .records import Hold, decode, hashfile, require, sha
+from .records import Hold, decode, require, sha
 
 
 def relative_name(name):
@@ -18,26 +18,6 @@ def relative_name(name):
             and "\x00" not in name and path.as_posix() == name,
             "Invalid artifact name")
     return name
-
-
-def verify(path, pins):
-    for name, expected in pins.items():
-        require(hashfile(path / relative_name(name)) == expected, f"Pin mismatch {name}")
-
-
-def manifest(root):
-    records = {}
-    for item in sorted(root.rglob("*")):
-        require(not item.is_symlink(), f"Unexpected symlink {item}")
-        if not item.is_file() or "__pycache__" in item.parts or item.suffix in (
-            ".pyc", ".o", ".so"
-        ):
-            continue
-        name = relative_name(item.relative_to(root).as_posix())
-        require(not name.startswith("-") and not any(c.isspace() for c in name),
-                f"Invalid artifact path {name}")
-        records[name] = hashfile(item)
-    return records
 
 
 def manifest_lines(data):

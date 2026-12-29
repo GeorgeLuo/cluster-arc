@@ -1,140 +1,231 @@
-"""A surviving request must never be detached from its original journal."""
-from contextlib import closing
-from pathlib import Path
-import shutil
-import sqlite3
-import tempfile
+"""An operator settles, retries or drops an attempt that nobody can explain."""
 import unittest
-from unittest.mock import patch
 
-from cluster_arc import Hold, Ledger
-from cluster_arc.plan import example, workflow
-from cluster_arc.records import hashfile, put
-from cluster_arc.runtime import initialize, open_run
+from cluster_arc import Continue, Done, Hold, Limited, Pending, Running, Unsent, views
+from cluster_arc.records import exclusive
+from support import DESK, FLOW, TEAM, JobTest, done, routine
 
 
-def snapshot(root):
-    return {p.relative_to(root): hashfile(p) if p.is_file() else None
-            for p in root.rglob("*")}
+class Held(JobTest):
+    """A team whose first worker attempt ended without a trace."""
 
-
-class Recovery(unittest.TestCase):
     def setUp(self):
-        temp = self.enterContext(tempfile.TemporaryDirectory())
-        self.root = Path(temp).resolve() / "job"
-        self.plan = example()
-        self.plan["staff"]["profiles"]["author"]["adapter"] = "file"
+        super().setUp()
+        self.held = self.job(TEAM, {("writer", 1, 1): OSError("connection reset")})
+        self.held.run()
 
-    def pending(self):
-        first = initialize(self.root, self.plan)
-        earlier = (self.root / "journal.sqlite").read_bytes()
-        with open_run(self.root) as job:
-            job.control("resume")
-            result = job.execute(once=True)
-            self.assertTrue(result["pending"])
-            self.assertEqual(first["run"], result["run"])
-        return earlier, result
+    def evidence(self, outcome):
+        self.agents.evidence["writer"] = outcome
 
-    def refuse(self, root):
-        before = snapshot(root)
-        with (
-            patch("cluster_arc.runtime.Ledger", wraps=Ledger) as opened,
-            patch("cluster_arc.runtime.secrets.token_hex", return_value="0" * 32) as nonce,
-        ):
-            with self.assertRaises(Hold):
-                initialize(root, self.plan)
-            nonce.assert_not_called()
-            self.assertEqual(snapshot(root), before)
-            for readonly in (True, False):
-                with self.assertRaises(Hold):
-                    with open_run(root, readonly=readonly):
-                        self.fail("Opened work without its journal")
-                self.assertEqual(snapshot(root), before)
-            self.assertTrue(all(call.kwargs.get("readonly") for call in opened.call_args_list))
+    def test_the_status_says_who_is_held_and_what_to_do(self):
+        view = views.status(self.held)
+        self.assertEqual(view["state"], "held")
+        self.assertRegex(view["waiting_for"][0], "writer turn 1 is held: OSError at .*settle, retry or drop")
+        self.held.run()
+        self.assertEqual(len(self.agents.of("writer")), 1, "driving again changes nothing")
 
-    def test_missing_zero_empty_and_older_journals(self):
-        earlier, _ = self.pending()
-        for damage in ("missing", "zero", "empty", "older"):
-            with self.subTest(damage=damage):
-                root = self.root.with_name(damage)
-                shutil.copytree(self.root, root)
-                journal = root / "journal.sqlite"
-                if damage == "missing":
-                    journal.unlink()
-                elif damage == "zero":
-                    journal.write_bytes(b"")
-                elif damage == "empty":
-                    with closing(sqlite3.connect(journal, isolation_level=None)) as db:
-                        db.execute("delete from events")
-                else:
-                    journal.write_bytes(earlier)
-                self.refuse(root)
+    def test_settle_accepts_only_what_the_evidence_shows(self):
+        for outcome in (None, Unsent({"log": "empty"}), Running(), OSError("unreadable log")):
+            self.evidence(outcome)
+            self.assertRaises(Hold, self.held.settle, "writer")
+        self.evidence(done(text="Finished after all."))
+        before = self.held.state()
+        self.assertEqual(self.held.settle("writer", check=True)["evidence"], "done")
+        self.assertEqual(self.held.state(), before)
+        s = self.held.settle("writer")
+        self.assertEqual(s["latest"]["writer"]["choice"], "return")
+        self.assertRaises(Hold, self.held.settle, "writer")
+        self.assertEqual(self.held.run()["phase"], "approved")
+        self.assertIn(b"Finished after all.", self.agents.of("lead")[1].prompt)
 
-    def test_work_is_evidence_even_without_lock_files(self):
-        self.pending()
-        for name in ("driver.lock", "advance.lock", "journal.sqlite"):
-            (self.root / name).unlink()
-        self.refuse(self.root)
+    def test_settling_keeps_every_check_of_a_normal_result(self):
+        self.evidence(lambda turn: Done("w", {"model": "other"}, "text"))
+        with self.assertRaisesRegex(Hold, "other settings"):
+            self.held.settle("writer")
+        lead = self.held.state()["sessions"]["lead"]["id"]
+        self.evidence(lambda turn: Done(self.held.objects.read(lead).decode(), turn.profile, "text"))
+        self.assertRaises(Hold, self.held.settle, "writer")
+        self.assertEqual(self.held.state()["active"]["writer"]["status"], "held")
+
+    def test_settling_can_also_find_a_limit_or_a_segment(self):
+        for outcome in (lambda turn: Limited(int(self.clock()), session="w"),
+                        lambda turn: Continue("w", turn.profile)):
+            self.evidence(outcome)
+            self.held.settle("writer")
+            self.assertEqual(self.held.run()["phase"], "approved")
+            self.assertEqual(self.agents.of("writer")[1].session, "w")
+            self.setUp()
+
+    def test_retry_needs_proof_or_your_word(self):
+        with self.assertRaisesRegex(Hold, "Nothing proves"):
+            self.held.retry("writer")
+        self.evidence(done(text="Finished."))
+        with self.assertRaisesRegex(Hold, "Use settle"):
+            self.held.retry("writer", confirmed="It did nothing")
+        self.evidence(Running())
+        with self.assertRaisesRegex(Hold, "still runs"):
+            self.held.retry("writer", confirmed="It did nothing")
+        self.evidence(Unsent({"log": "no input arrived"}))
+        self.assertEqual(self.held.retry("writer", check=True)["evidence"], "unsent")
+        self.held.retry("writer")
+        self.assertRaises(Hold, self.held.retry, "writer")
+        self.assertEqual(self.held.run()["phase"], "approved")
+        first, second = self.agents.of("writer")
+        self.assertEqual((first.prompt, first.code, first.number), (second.prompt, second.code, second.number))
+        self.assertNotEqual(first.id, second.id)
+
+    def test_a_retry_never_reaches_the_decision_makers(self):
+        self.held.retry("writer", confirmed="The machine was rebooted before the agent began")
+        self.held.run()
+        for role in ("arbiter", "lead"):
+            for turn in self.agents.of(role):
+                self.assertNotIn(b"reboot", turn.prompt)
+                self.assertNotIn(b"attempt", turn.prompt)
+        event, = self.events(self.held, "retry")
+        self.assertIn(b"rebooted", self.held.objects.read(event["data"]["evidence"]))
+
+    def test_any_role_and_any_turn_can_be_retried(self):
+        for role, number in (("arbiter", 1), ("arbiter", 2), ("lead", 1), ("lead", 2), ("writer", 2)):
+            with self.subTest(role=role, number=number):
+                job = self.job(TEAM, {(role, number, 1): OSError("never launched"),
+                                      ("lead", 2): done("assign") if role == "writer" else routine},
+                               {role: Unsent({"process": "none"})}, name=f"{role}-{number}")
+                self.assertEqual(job.run()["active"][role]["status"], "held")
+                job.retry(role)
+                self.assertEqual(job.run()["phase"], "approved")
+                attempts = [turn for turn in self.agents.of(role) if turn.number == number]
+                self.assertEqual([turn.attempt for turn in attempts], [1, 2])
+                self.assertEqual(attempts[0].session, attempts[1].session)
+
+    def test_drop_goes_on_without_the_answer(self):
+        self.evidence(Running())
+        self.assertRaises(Hold, self.held.drop, "writer", "Not needed")
+        self.evidence(None)
+        self.assertRaises(Hold, self.held.drop, "writer", " ")
+        self.held.drop("writer", "The task was a mistake")
+        self.held.run(once=True)
+        lead = self.agents.of("lead")[1]
+        self.assertIn(b"did not finish: writer", lead.prompt)
+        self.assertNotIn(b"mistake", lead.prompt)
+
+    def test_a_result_nobody_read_can_be_taken_back(self):
+        job = self.job(TEAM, {("writer", 1, 1): lambda turn: (
+            job.pause(), done(text="My tools do not start.")(turn))[1]}, name="unread")
+        job.run()
+        with self.assertRaisesRegex(Hold, "Nothing proves"):
+            job.retry("writer")
+        s = job.retry("writer", confirmed="No command ran, the helper was missing")
+        self.assertTrue(s["paused"])
+        job.resume()
+        self.assertEqual(job.run()["phase"], "approved")
+        first, second = self.agents.of("writer")
+        self.assertEqual((second.prompt, second.session), (first.prompt, None))
+        self.assertNotIn(b"tools do not start", b"".join(turn.prompt for turn in self.agents.calls))
+        self.assertRaises(Hold, job.retry, "writer", confirmed="Too late, it was read")
+
+    def test_a_living_driver_explains_its_own_turns(self):
+        job = self.job(FLOW, name="alive")
+
+        def ask_for_help(turn):
+            other = self.reopen(job)
+            self.assertRaises(Pending, other.settle, "author")
+            self.assertRaises(Pending, other.retry, "author", confirmed="x")
+            self.assertRaises(Pending, other.drop, "author", "x")
+            return routine(turn)
+
+        self.agents.table = {("author", 1): ask_for_help}
+        self.assertEqual(job.run()["phase"], "done")
+
+    def test_a_limited_turn_can_be_dropped_but_not_retried(self):
+        job = self.job(FLOW, {("author", 1, 1): lambda turn: (job.pause(), Limited(int(self.clock())))[1]},
+                       name="limited")
+        job.run()
+        for call in (lambda: job.settle("author"), lambda: job.retry("author", confirmed="x")):
+            with self.assertRaisesRegex(Hold, "usage limit"):
+                call()
+        job.drop("author", "Start over with a new request")
+        job.resume()
+        self.assertEqual(job.run()["phase"], "done")
+
+    def test_a_flow_step_can_be_retried_or_dropped(self):
+        job = self.job(FLOW, {("author", 1, 1): OSError("exit 1")}, name="flow")
+        job.run()
+        with self.assertRaisesRegex(Hold, "no unfinished turn"):
+            job.retry("editor", confirmed="It never began")
+        job.retry("author", confirmed="The process ended and changed nothing")
+        self.assertEqual(job.run()["phase"], "done")
+        self.assertEqual([t.attempt for t in self.agents.of("author")], [1, 2, 1])
+
+    def test_a_held_question_does_not_follow_the_member_forever(self):
+        job = self.job(DESK, {("reviewer", 1, 1): OSError("lost")}, name="desk")
+        key, _ = job.ask("reviewer", b"Anyone there?")
+        job.run()
+        job.retry("reviewer", confirmed="Asking twice is harmless here")
+        job.run()
+        self.assertEqual(job.answer(key), "From reviewer.")
 
 
-    def test_empty_interrupted_initialization_and_intact_reentry(self):
-        for stage in ("fresh", "plan", "folder", "zero", "schema"):
-            with self.subTest(stage=stage):
-                root = self.root.with_name(stage)
-                root.mkdir(mode=0o700)
-                if stage != "fresh":
-                    put(root / "plan.json", self.plan)
-                if stage in ("folder", "zero", "schema"):
-                    (root / "work").mkdir(mode=0o700)
-                if stage == "zero":
-                    (root / "journal.sqlite").touch(mode=0o600)
-                if stage == "schema":
-                    Ledger(root / "journal.sqlite", workflow(self.plan)).close()
-                first = initialize(root, self.plan)
-                self.assertTrue(first["paused"])
-                self.assertEqual(initialize(root, self.plan), first)
-                with open_run(root) as job:
-                    self.assertTrue(job.verify()["verified"])
-        _, pending = self.pending()
-        before = snapshot(self.root)
-        self.assertEqual(initialize(self.root, self.plan), pending)
-        self.assertEqual(snapshot(self.root), before)
+class Interrupt(JobTest):
+    def test_only_a_running_attempt_can_be_interrupted(self):
+        job = self.job(FLOW)
+        self.assertRaises(Hold, job.interrupt, "author")
+        stopped = []
+        self.agents.interrupt = lambda turn, force: stopped.append((turn.role, force))
 
-    def test_verify_rechecks_newly_discovered_work(self):
-        self.pending()
-        with open_run(self.root) as job:
-            (self.root / "work" / "unaccounted").mkdir(mode=0o700)
-            before = snapshot(self.root)
-            with self.assertRaises(Hold):
-                job.verify()
-            self.assertEqual(snapshot(self.root), before)
+        def hang(turn):
+            self.reopen(job).interrupt("author", force=True)
+            raise OSError("terminated")
 
-    def test_completed_work_and_driver_marker_prevent_reinitialization(self):
-        initialize(self.root)
-        with open_run(self.root) as job:
-            job.control("resume")
-            job.execute(once=True)
-        self.plan = example()
-        (self.root / "journal.sqlite").unlink()
-        self.refuse(self.root)
-        # Even after losing request files, a prior driver is inconsistent
-        # with an interrupted initialization.
-        shutil.rmtree(self.root / "work")
-        (self.root / "work").mkdir(mode=0o700)
-        self.refuse(self.root)
+        self.agents.table = {("author", 1): hang}
+        self.assertEqual(job.run()["active"]["author"]["status"], "held")
+        self.assertEqual(stopped, [("author", True)])
 
-    def test_publication_during_observation_is_accounted_for(self):
-        initialize(self.root, self.plan)
-        original = Path.iterdir
-        submitted = []
-        with open_run(self.root) as writer:
-            writer.control("resume")
 
-            def interleave(path):
-                if path == self.root / "work" and not submitted:
-                    submitted.append(writer.execute(once=True)["intent"])
-                return original(path)
+class Restore(JobTest):
+    def test_the_work_goes_back_and_nothing_is_lost(self):
+        def spoil(turn):
+            (turn.work / "draft.txt").write_text("half finished")
+            (turn.work / "scrap").write_text("junk")
+            raise OSError("exit 1")
 
-            with patch.object(Path, "iterdir", interleave), open_run(self.root, readonly=True) as reader:
-                self.assertEqual(len(submitted), 1)
-                self.assertEqual(reader.status()["intent"], submitted[0])
+        place = self.base / "place"
+        place.mkdir()
+        (place / "draft.txt").write_text("accepted")
+        job = self.job(TEAM, {("writer", 1, 1): spoil}, work=place)
+        job.run()
+        with exclusive(job.root / "driver.lock"):
+            self.assertRaises(Pending, job.restore)
+        job.restore()
+        self.assertEqual({p.name: p.read_text() for p in place.iterdir()}, {"draft.txt": "accepted"})
+        kept, = job.root.glob("replaced-*")
+        self.assertEqual((kept / "draft.txt").read_text(), "half finished")
+        with self.assertRaisesRegex(Hold, "already matches"):
+            job.restore()
+        job.retry("writer", confirmed="The files are back")
+        self.assertEqual(job.run()["phase"], "approved")
+
+    def test_a_review_does_not_begin_on_changed_files(self):
+        job = self.job(TEAM)
+        while job.state()["phase"] != "review":
+            job.run(once=True)
+        (job.root / "work/late.txt").write_text("edited by hand")
+        with self.assertRaisesRegex(Hold, "Run restore"):
+            job.run()
+        self.assertEqual(len(self.agents.of("arbiter")), 1)
+        job.restore()
+        self.assertEqual(job.run()["phase"], "approved")
+
+    def test_only_a_team_records_its_files(self):
+        self.assertRaises(Hold, self.job(FLOW).restore)
+
+    def test_files_stay_while_an_attempt_may_still_use_them(self):
+        job = self.job(TEAM, {"writer": lambda turn: (
+            (turn.work / "partial").write_text("x"), Running())[1]}, {"writer": Running()})
+        self.assertEqual(self.leave(job)["active"]["writer"]["status"], "running")
+        with self.assertRaisesRegex(Hold, "running turns"):
+            job.restore()
+        self.assertTrue((job.root / "work/partial").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cluster-arc"
-version = "0.1.0"
-description = "A durable local workflow engine with explicit handoffs"
+version = "0.2.0"
+description = "Run teams of agents as durable jobs with review, evidence and recovery"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
 cluster-arc = "cluster_arc.cli:main"
-cluster-arc-messages = "cluster_arc_team.messages:main"
 
 [tool.setuptools]
-packages = ["cluster_arc", "cluster_arc.capacity", "cluster_arc_team"]
+packages = ["cluster_arc"]

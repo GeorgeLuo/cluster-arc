@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from cluster_arc.records import Hold, hashfile
-from cluster_arc_team.sqlite_copy import snapshots
+from cluster_arc.sqlite_copy import snapshots
 
 
 class IndexCopies(unittest.TestCase):
@@ -119,7 +119,7 @@ class IndexCopies(unittest.TestCase):
 import sys
 from pathlib import Path
 from cluster_arc.records import Pending
-from cluster_arc_team.sqlite_copy import snapshots
+from cluster_arc.sqlite_copy import snapshots
 try:
     with snapshots([Path(sys.argv[1])], Path(sys.argv[2])):
         sys.exit(1)

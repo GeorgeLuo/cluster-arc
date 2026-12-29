@@ -1,4 +1,4 @@
-"""Canonical receipts and private, write-once records for local coordinators."""
+"""Canonical bytes, digests, write-once files and locks."""
 
 import contextlib
 import datetime
@@ -6,16 +6,18 @@ import fcntl
 import hashlib
 import json
 import os
-import tempfile
 from pathlib import Path
+import shutil
+import stat
+import tempfile
 
 
 class Hold(Exception):
-    """A precondition requires an operator or a verified repair."""
+    """Something needs an operator or verified evidence before work can go on."""
 
 
 class Pending(Exception):
-    """The same action may be polled again with its original key."""
+    """Nothing is wrong. Another owner is busy or a result has not arrived yet."""
 
 
 def require(condition, message):
@@ -37,34 +39,47 @@ def digest(value):
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-
-
-def _regular(path):
-    require(path.resolve() == path and path.is_file(), f"Invalid record {path}")
-
-
-def read(path, limit=64 << 20):
-    _regular(path)
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-    require(len(data) <= limit, f"Oversized record {path}")
-    return data
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
 
 
 def decode(data):
-    """Reject ambiguous records, including duplicate keys and nonfinite numbers."""
+    """Parse strict JSON. Duplicate keys and nonfinite numbers are ambiguous."""
     def mapping(pairs):
         obj = dict(pairs)
         require(len(obj) == len(pairs), "Duplicate JSON field")
         return obj
 
     try:
-        obj = json.loads(data, object_pairs_hook=mapping)
-        canonical(obj)
-        return obj
+        value = json.loads(data, object_pairs_hook=mapping)
+        canonical(value)
+        return value
     except (ValueError, TypeError, RecursionError) as exc:
         raise Hold("Invalid JSON record") from exc
+
+
+def private(path, *, directory=False):
+    """Require an owner-only entry reached without links. A file has a single name."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise Hold(f"Missing {path.name}") from exc
+    kind = stat.S_ISDIR(info.st_mode) if directory else (
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    require(kind and path.resolve() == path and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o077, f"Use an owner-only {path.name} without links")
+    return path
+
+
+def _regular(path):
+    require(path.resolve() == path and path.is_file(), f"Invalid record {path.name}")
+
+
+def read(path, limit=64 << 20):
+    _regular(path)
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    require(len(data) <= limit, f"Oversized record {path.name}")
+    return data
 
 
 def load(path):
@@ -85,41 +100,37 @@ def syncdir(folder):
         os.close(fd)
 
 
-def directory(path, *, mode=0o700, owner=None):
-    require(path.resolve() == path, f"Unsafe directory {path}")
+def directory(path):
+    """Create one private directory, or accept the one already there."""
+    require(path.parent.resolve() == path.parent and not path.is_symlink(),
+            f"Unsafe directory {path.name}")
     try:
-        path.mkdir(mode=mode)
+        path.mkdir(mode=0o700)
     except FileExistsError:
         pass
     else:
-        if owner:
-            os.chown(path, *owner)
-        path.chmod(mode)
+        path.chmod(0o700)
         syncdir(path.parent)
-    uid = owner[0] if owner else os.getuid()
-    require(path.is_dir() and path.stat().st_uid == uid, f"Unexpected owner {path}")
-    return path
+    return private(path, directory=True)
 
 
-def put(path, data, *, mode=0o400, owner=None, change=False, create_only=False):
+def put(path, data, *, mode=0o400, change=False, create_only=False):
     """Publish a complete record. Identical repeats are allowed by default.
 
-    Use create_only for a durable claim before an external effect. Any prior
-    publication requires reconciliation, including an identical repeat.
+    Use create_only for a durable claim. Any earlier record then needs an
+    operator, even an identical one.
     """
     require(type(create_only) is bool and not (change and create_only),
             "Invalid publication mode")
     payload = data if isinstance(data, bytes) else canonical(data) + b"\n"
     folder = path.parent
     require(folder.resolve() == folder and folder.is_dir() and not path.is_symlink(),
-            f"Unsafe destination {path}")
+            f"Unsafe destination {path.name}")
     fd, name = tempfile.mkstemp(prefix=".pending-", dir=folder)
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(payload)
             out.flush()
-            if owner:
-                os.fchown(fd, *owner)
             os.fchmod(fd, mode)
             os.fsync(fd)
         if change:
@@ -128,22 +139,138 @@ def put(path, data, *, mode=0o400, owner=None, change=False, create_only=False):
             try:
                 os.link(name, path)
             except FileExistsError:
-                require(not create_only, f"Record already exists at {path}")
-                require(hashfile(path) == sha(payload), f"Existing record differs at {path}")
+                require(not create_only, f"Record already exists at {path.name}")
+                require(hashfile(path) == sha(payload), f"Existing record differs at {path.name}")
         syncdir(folder)
     finally:
         Path(name).unlink(missing_ok=True)
 
 
+def copy(source, target, *, mode=0o400):
+    """Copy a file of any size to a new name and return the digest of the copy."""
+    _regular(source)
+    fd, name = tempfile.mkstemp(prefix=".pending-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as out, source.open("rb") as stream:
+            shutil.copyfileobj(stream, out)
+            out.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        os.link(name, target)
+        syncdir(target.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return hashfile(target)
+
+
 @contextlib.contextmanager
 def exclusive(path, *, wait=False):
-    """Take a process lock without queuing a second driver."""
-    require(path.resolve() == path and (not path.exists() or path.is_file()),
-            f"Unsafe lock {path}")
-    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "ab") as stream:
+    """Hold a process lock. Without wait a busy lock is Pending, never a queue."""
+    require(path.parent.resolve() == path.parent and not path.is_symlink()
+            and (not path.exists() or path.is_file()), f"Unsafe lock {path.name}")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "rb+") as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as exc:
-            raise Pending(f"Another invocation owns {path.name}") from exc
-        yield
+            raise Pending(f"Another process holds {path.name}") from exc
+        yield stream
+
+
+def busy(path):
+    """Report whether a process holds this lock, without creating or keeping it."""
+    if not path.exists():
+        return False
+    with private(path).open("rb") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def scan(root, ignore=("__pycache__",)):
+    """Describe a tree by content. Links are recorded by target and never followed."""
+    require(root.resolve() == root and root.is_dir(), f"Invalid directory {root.name}")
+    entries = {}
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if any(part in ignore for part in relative.parts):
+            continue
+        info, name = path.lstat(), relative.as_posix()
+        if stat.S_ISLNK(info.st_mode):
+            entries[name] = {"link": os.readlink(path)}
+        elif stat.S_ISREG(info.st_mode):
+            entries[name] = {"sha256": hashfile(path), "exec": bool(info.st_mode & 0o100)}
+        else:
+            require(stat.S_ISDIR(info.st_mode), f"Unsupported file {name}")
+    return entries
+
+
+class Objects:
+    """Private bytes addressed by their SHA-256. The journal stores only the digests."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def save(self, value):
+        raw = value if type(value) is bytes else (
+            value.encode() if type(value) is str else canonical(value))
+        key = sha(raw)
+        if not (self.root / key).exists():
+            put(self.root / key, raw)
+        return key
+
+    def read(self, key):
+        raw = read(self.root / key)
+        require(sha(raw) == key, "A saved object changed")
+        return raw
+
+    def load(self, key):
+        return decode(self.read(key))
+
+    def tree(self, root, ignore=("__pycache__",)):
+        """Save every file of a quiet tree and return the digest of its listing."""
+        entries = scan(root, ignore)
+        for name, entry in entries.items():
+            key = entry.get("sha256")
+            if key and not (self.root / key).exists():
+                if copy(root / name, self.root / key) != key:
+                    (self.root / key).unlink()
+                    raise Hold("The files are changing. Try again when they are quiet")
+        require(scan(root, ignore) == entries, "The files are changing. Try again when they are quiet")
+        return self.save(entries)
+
+    def write(self, entry, path, *, writable=True):
+        """Write one entry of a saved tree."""
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if "link" in entry:
+            path.symlink_to(entry["link"])
+        else:
+            mode = (0o600 if writable else 0o400) | (0o100 if entry["exec"] else 0)
+            require(copy(self.root / entry["sha256"], path, mode=mode) == entry["sha256"],
+                    "A saved object changed")
+
+    def restore(self, key, root, *, writable=True):
+        """Write a saved tree into an empty directory."""
+        require(not any(directory(root).iterdir()), f"The directory {root.name} is not empty")
+        for name, entry in self.load(key).items():
+            self.write(entry, root / name, writable=writable)
+
+    def reset(self, key, root, kept, ignore=("__pycache__",)):
+        """Make a tree match a saved one. Whatever differs moves to kept first."""
+        wanted, present = self.load(key), scan(root, ignore)
+        changed = sorted(name for name in wanted.keys() | present.keys()
+                         if wanted.get(name) != present.get(name))
+        if changed:
+            kept.mkdir(mode=0o700)
+        for name in filter(present.__contains__, changed):
+            (kept / name).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.move(root / name, kept / name)
+        for folder, _, _ in os.walk(root, topdown=False):
+            if folder != str(root) and not os.listdir(folder):
+                os.rmdir(folder)
+        for name in filter(wanted.__contains__, changed):
+            self.write(wanted[name], root / name)
+        require(scan(root, ignore) == wanted, "The files are changing. Try again when they are quiet")
+        return changed

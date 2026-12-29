@@ -95,8 +95,13 @@ class Usage(unittest.TestCase):
 
     def test_malformed_reports_fail_closed(self):
         for report in (
+            [],
             {"total": {"input": 1}},
+            {"scope": "delta"},
             {"scope": "delta", "samples": []},
+            {"scope": "delta", "total": {}, "cost": 1},
+            {"scope": "delta", "samples": [{"output": 1}], "total": {"output": 2}},
+            {"scope": "delta", "total": {"input": 9, "fresh": 1, "cache_read": 1, "cache_write": 1}},
             {"scope": "delta", "total": {"input": True}},
             {"scope": "delta", "total": {"input": 1, "cache_read": 2}},
             {"scope": "delta", "total": {"output": -1}},
@@ -106,3 +111,8 @@ class Usage(unittest.TestCase):
         ):
             with self.subTest(report=report), self.assertRaises(Hold):
                 normalize(report)
+        self.assertRaises(Hold, normalize, cumulative("a", input=1), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
