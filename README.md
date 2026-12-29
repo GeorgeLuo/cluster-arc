@@ -26,6 +26,10 @@ when the host can prove the attempt never executed the assignment.
 `cluster-arc ask TEAM ROLE < question.txt`. Follow-ups continue that member's
 conversation. Reconnect by request ID while the approved workflow stays closed.
 
+[Transfer a single retained member](docs/single.md) to a named owner at a
+committed checkpoint. Keep the existing inbox, verify one acknowledgment
+and accept new tasks on demand.
+
 ## Try it from the checkout
 
 ~~~sh

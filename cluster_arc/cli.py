@@ -8,13 +8,15 @@ import sys
 from .plan import example
 from .records import Hold, Pending, canonical, load, read
 from .runtime import initialize, open_run
-from cluster_arc_team import ask, duplicate, retry
+from cluster_arc_team import ask, duplicate, retry, single_cli
 
 
 def parse(args):
     parser = argparse.ArgumentParser(description=__doc__)
     choices = parser.add_subparsers(dest="op", required=True)
     choices.add_parser("example", help="print a sample plan")
+    single_cli.options(choices.add_parser("single", allow_abbrev=False,
+                                          help="transfer and operate one retained member"))
     duplicate.options(choices.add_parser("duplicate", allow_abbrev=False,
                                          help="create a named team from an approved source"))
     action = choices.add_parser("retry", allow_abbrev=False,
@@ -97,6 +99,8 @@ def main(argv=None):
     os.umask(0o077)
     try:
         args = parse(argv)
+        if args.op == "single":
+            return single_cli.command(args)
         if args.op == "ask":
             return ask.command(args)
         result = run(args)
