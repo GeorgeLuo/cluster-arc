@@ -102,3 +102,9 @@ can write to the directory.
 
 Run the tests with `python3 -m unittest discover -s tests`. They need no network,
 and they run the commands in this documentation.
+
+### Switch a service to another build
+
+For an adapter that runs as a service, [check and select the build](docs/switch.md)
+at a paused checkpoint. The same command can select an existing build again or
+return to a previous one without rewinding work.
