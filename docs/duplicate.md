@@ -100,3 +100,27 @@ visible final output strictly after the verified boundary on the selected
 conversation. `JsonLines(factory, start=(offset, prefix))` can skip the
 verified historical prefix for an append-only viewer. Keep original bytes
 private. A changed, ambiguous or incomplete boundary requires a hold.
+
+## Held worker recovery
+
+An installation can provide a trusted recovery adapter for a specific,
+independently verifiable interruption. Check the existing name and both
+pins before doing anything that could resume it.
+
+~~~sh
+python3 -m cluster_arc recover ./copy --head "$RECEIPT" --release "$INSTALLED" \
+  --site "$REPAIR_ADAPTER" --check
+~~~
+
+The optional adapter method `recover(root, head, release, role, *, check)`
+receives the sole held worker from the verified journal. With `--check` it
+must only inspect eligibility. An applicable repair can be requested by
+omitting `--check`. Before making changes the adapter must lock and
+recheck the receipt, prove all providers idle, bind the exact request,
+session and returned evidence, and reject any evidence it cannot verify.
+Preserve the old kit and the hold. Record adapter changes with a paused
+upgrade and use the journal reconciliation transition for the actual
+delivery. Resume only a pause the repair owns. An interrupted assignment
+remains an interrupted assignment. Only the coordinator can issue further
+work. A changed head, operator pause, task fault, capacity boundary,
+approval or competing owner must prevent recovery.

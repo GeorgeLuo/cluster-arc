@@ -360,6 +360,44 @@ class Duplication(unittest.TestCase):
         self.assertTrue(result["submitted"])
         self.assertRaises(Hold, run, options)
 
+    def test_recovery_requires_exact_worker_hold_and_respects_pause(self):
+        data = self.make()
+        child = self.child()
+        module = self.base / "handler.py"
+        put(module, b"def recover(root, head, release, role, *, check):\n    return (role, check)\n")
+
+        def invoke(head=None, release=None):
+            return run(parse(["recover", str(self.dest), "--head", head or child.s["receipt"],
+                              "--site", str(module), "--check", "--release", release or data["release"]]))
+
+        self.assertRaises(Hold, invoke)
+        child.settle(child.ack(child.begin("arbiter")), "dispatch")
+        lead = child.ack(child.begin("lead"))
+        worker = child.begin("writer")
+        child.record("stall", **worker, evidence=digest("failure"))
+        self.assertRaises(Hold, invoke)
+        child.settle(lead, "yield")
+        self.assertRaises(Hold, invoke, data["initial"])
+        self.assertRaises(Hold, invoke, release=digest("different"))
+        self.assertEqual(("writer", True), invoke())
+        self.assertEqual(child.s, child.db.replay())
+        child.record("pause")
+        self.assertRaises(Hold, invoke)
+        self.assertEqual(1, len(self.site.activated))
+
+    def test_recovery_rejects_a_controller_stall(self):
+        data = self.make()
+        child = self.child()
+        child.settle(child.ack(child.begin("arbiter")), "dispatch")
+        lead = child.begin("lead")
+        child.record("stall", **lead, evidence=digest("failure"))
+        module = self.base / "handler.py"
+        put(module, b"def recover(*args, **kwargs): return True\n")
+        options = parse(["recover", str(self.dest), "--head", child.s["receipt"],
+                         "--site", str(module), "--release", data["release"]])
+        self.assertRaises(Hold, run, options)
+        self.assertEqual(child.s, child.db.replay())
+
     def test_viewer_excludes_the_approved_prefix(self):
         class Lines(list):
             add = list.append

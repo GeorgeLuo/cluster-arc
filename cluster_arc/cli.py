@@ -17,6 +17,13 @@ def parse(args):
     choices.add_parser("example", help="print a sample plan")
     duplicate.options(choices.add_parser("duplicate", allow_abbrev=False,
                                          help="create a named team from an approved source"))
+    action = choices.add_parser("recover", allow_abbrev=False,
+                                help="check or reconcile a held worker in a named team")
+    action.add_argument("root", type=Path)
+    action.add_argument("--site", required=True, type=Path, help="trusted local recovery adapter")
+    action.add_argument("--head", required=True, help="expected stalled journal receipt")
+    action.add_argument("--release", required=True, help="expected installed release digest")
+    action.add_argument("--check", action="store_true", help="only verify evidence and eligibility")
     ask.options(choices.add_parser("ask", allow_abbrev=False,
                                    help="address a retained member without advancing a workflow"))
     for op in ("init", "status", "history", "step", "run", "pause", "drain", "resume",
@@ -47,7 +54,7 @@ def parse(args):
 
 def run(args):
     op = args.op
-    if op == "duplicate":
+    if op in ("duplicate", "recover"):
         return duplicate.command(args)
     if op == "example":
         return example()

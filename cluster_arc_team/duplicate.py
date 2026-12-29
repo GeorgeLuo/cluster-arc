@@ -16,7 +16,7 @@ from cluster_arc.records import (Hold, Pending, canonical, digest, hashfile, loa
                                  require, sha, syncdir)
 from .inquiry import Inquiries, roster
 from .receipts import pin
-from .rounds import Rounds
+from .rounds import CONTROLLERS, Rounds
 
 
 def options(parser):
@@ -242,6 +242,31 @@ def duplicate(source, destination, carry, goal, site, *, approval=None, inquiry=
     return dict(job=root.name, path=str(root), carried=selected, **launch, submitted=True)
 
 
+def stalled_worker(state, head):
+    """A single delivery may need reconciliation. This never retries the request."""
+    pin(head)
+    require(state["receipt"] == head and state.get("origin") and state["phase"] == "work"
+            and not state["paused"] and not state["fault"] and not state["capacity"]
+            and len(state["active"]) == 1, "Expected one held worker in an open duplicate")
+    role, turn = next(iter(state["active"].items()))
+    require(role not in CONTROLLERS and turn["status"] in ("running", "acknowledged")
+            and set(state["stalls"]) == {turn["id"]}, "No unique held worker")
+    return role
+
+
+def recover(root, head, release, site, *, check):
+    """Route a pinned interruption to a trusted site with no new work request."""
+    root = Path(root).absolute()
+    pin(release)
+    require(root.resolve() == root and _package(root / "kit", "release.json") == release,
+            "Wrong installed team release")
+    with closing(Rounds(root / "run/rounds.sqlite", release, readonly=True)) as db:
+        state = db.replay()
+        role = stalled_worker(state, head)
+    require(state["origin"]["plan"] == digest(load(root / "lineage.json")), "Wrong team plan")
+    return site.recover(root, head, release, role, check=check)
+
+
 def command(args):
     script = args.site.absolute()
     require(script.resolve() == script and script.is_file() and script.stat().st_uid in (0, os.getuid())
@@ -250,16 +275,20 @@ def command(args):
     try:
         # Loading the operator's adapter must not add cache files to its seal.
         sys.dont_write_bytecode = True
-        goal = read(args.goal.absolute(), 65536)
         info = importlib.util.spec_from_file_location("cluster_arc_local_site", script)
         require(info and info.loader, "Missing host adapter")
         site = importlib.util.module_from_spec(info)
         info.loader.exec_module(site)
+        if getattr(args, "op", None) == "recover":
+            return recover(args.root, args.head, args.release, site, check=args.check)
+        goal = read(args.goal.absolute(), 65536)
         return duplicate(args.source, args.name, args.carry, goal, site,
                          approval=args.approval, inquiry=args.inquiry)
     except (Hold, Pending):
         raise
     except Exception as exc:
+        if getattr(args, "op", None) == "recover":
+            raise Hold("Recovery incomplete. Inspect the existing team before further action.") from exc
         raise Hold("Duplication incomplete. Inspect the reserved name before any further action.") from exc
     finally:
         sys.dont_write_bytecode = previous
