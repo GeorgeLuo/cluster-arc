@@ -1,6 +1,7 @@
 """Read-only local inputs for timeline adapters. No persistent offsets or raw log cache."""
 
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -90,9 +91,10 @@ class JsonLines:
     projection on replacement, observed shrinkage or changed boundary bytes.
     """
 
-    def __init__(self, factory, *, limit=16 << 20):
+    def __init__(self, factory, *, limit=16 << 20, start=None):
         self.factory = factory
         self.limit = limit
+        self.start = start
         self._reset()
 
     def _reset(self):
@@ -113,6 +115,22 @@ class JsonLines:
         with reader(path) as (source, info):
             if not self._same(source, info):
                 self._reset()
+                if self.start is not None:
+                    offset, prefix = self.start
+                    if type(offset) is not int or not 0 < offset <= info.st_size:
+                        raise ValueError("invalid history boundary")
+                    source.seek(0)
+                    checksum = hashlib.sha256()
+                    remaining = offset
+                    while remaining:
+                        raw = source.read(min(remaining, 1 << 20))
+                        if not raw:
+                            raise ValueError("short history prefix")
+                        checksum.update(raw)
+                        remaining -= len(raw)
+                    if not raw.endswith(b"\n") or checksum.hexdigest() != prefix:
+                        raise ValueError("changed history prefix")
+                    self.offset = offset
             self.identity = (info.st_dev, info.st_ino)
             self.changed, self.size = info.st_mtime_ns, info.st_size
             source.seek(self.offset)

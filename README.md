@@ -16,6 +16,9 @@ a halt. It leaves process execution to the host.
 [Independent review rounds](docs/rounds.md) add a separate dispatch author
 and reviewer, verified handoffs, corrective rounds and shared capacity holds.
 
+[Duplicate an approved team](docs/duplicate.md) with a new name and goal.
+Repeat `--carry ROLE` for each conversation to continue. Other roles start fresh.
+
 [Ask any retained member](docs/inquiries.md) with
 `cluster-arc ask TEAM ROLE < question.txt`. Follow-ups continue that member's
 conversation. Reconnect by request ID while the approved workflow stays closed.

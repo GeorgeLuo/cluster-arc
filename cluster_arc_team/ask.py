@@ -11,7 +11,7 @@ import sys
 from datetime import datetime, timezone
 
 from cluster_arc.plan import fields, name
-from cluster_arc.records import Hold, Pending, canonical, decode, hashfile, require
+from cluster_arc.records import Hold, Pending, canonical, decode, hashfile, load, require
 from .inquiry import LIMIT, TERMINAL, Inquiries, admission, answer, cursor, identifier, question
 
 WIRE = LIMIT + 1024
@@ -199,7 +199,12 @@ def run(args, stdin, err):
         # Publish the recovery key before the first possible external effect.
         if args.id is None:
             print(canonical(dict(key=key, role=args.role)).decode(), file=err, flush=True)
+        # A site can multiplex dynamically named members on one local listener.
+        # The packet still binds the member and conversation position.
         endpoint = root / "sockets" / (args.role + ".sock")
+        if ((root.parent / "ask.sock").is_socket()
+                and load(root / "kit" / "manifest.json").get("endpoint") == "shared"):
+            endpoint = root.parent / "ask.sock"
         state = submit(db, endpoint, key, args.role, body)
         if args.no_wait:
             return result_for(db, key)

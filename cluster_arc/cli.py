@@ -8,13 +8,15 @@ import sys
 from .plan import example
 from .records import Hold, Pending, canonical, load, read
 from .runtime import initialize, open_run
-from cluster_arc_team import ask
+from cluster_arc_team import ask, duplicate
 
 
 def parse(args):
     parser = argparse.ArgumentParser(description=__doc__)
     choices = parser.add_subparsers(dest="op", required=True)
     choices.add_parser("example", help="print a sample plan")
+    duplicate.options(choices.add_parser("duplicate", allow_abbrev=False,
+                                         help="create a named team from an approved source"))
     ask.options(choices.add_parser("ask", allow_abbrev=False,
                                    help="address a retained member without advancing a workflow"))
     for op in ("init", "status", "history", "step", "run", "pause", "drain", "resume",
@@ -45,6 +47,8 @@ def parse(args):
 
 def run(args):
     op = args.op
+    if op == "duplicate":
+        return duplicate.command(args)
     if op == "example":
         return example()
     if op == "init":

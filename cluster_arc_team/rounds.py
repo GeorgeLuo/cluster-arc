@@ -48,6 +48,30 @@ def ticket(state, role):
     return digest([state["run"], state["receipt"], state["round"], role])
 
 
+def session_for(state, role):
+    """An explicitly inherited identity is reserved even before its first turn."""
+    if role in state["sessions"]:
+        return state["sessions"][role]
+    origin = state.get("origin")
+    if origin and role in origin["carry"]:
+        return origin["members"][role]
+    return None
+
+
+def _origin(origin):
+    fields(origin, ("plan", "approval", "inquiry", "members", "carry"))
+    _pins(origin, "plan", "approval", "inquiry")
+    members, carry = origin["members"], origin["carry"]
+    require(type(members) is dict and all(k in members for k in CONTROLLERS),
+            "Missing source roles")
+    for role, session in members.items():
+        name(role)
+        pin(session)
+    require(len(set(members.values())) == len(members), "Shared source conversation")
+    require(type(carry) is list and all(type(k) is str and k in members for k in carry)
+            and carry == sorted(set(carry)), "Invalid carry selection")
+
+
 def _pins(data, *keys):
     for key in keys:
         pin(data[key])
@@ -76,7 +100,9 @@ def _open(s):
 
 def _plan(s, data):
     require(s["phase"] == "empty", "Already initialized")
-    fields(data, ("run", "profiles", "context", "snapshot", "window"))
+    fields(data, ("run", "profiles", "context", "snapshot", "window"), ("origin",))
+    if "origin" in data:
+        _origin(data["origin"])
     _pins(data, "run", "context", "snapshot")
     fields(data["profiles"], (*CONTROLLERS, "worker"))
     for profile in data["profiles"].values():
@@ -98,7 +124,7 @@ def _claim(s, d):
     name(role)
     _pins(d, "request", "basis")
     require(role not in s["active"] and d["id"] == ticket(s, role), "Already claimed")
-    require(d["session"] == s["sessions"].get(role), "Wrong or missing session")
+    require(d["session"] == session_for(s, role), "Wrong or missing session")
     previous = s["latest"].get(role)
     require(d["after"] == (previous["id"] if previous else None), "Wrong prior turn")
     if role in CONTROLLERS:
@@ -119,6 +145,10 @@ def _claim(s, d):
 
 def _bind(s, role, session):
     pin(session)
+    if "origin" in s:
+        inherited = session_for(s, role)
+        require(session == inherited if inherited else session not in s["origin"]["members"].values(),
+                "Unselected or replaced source conversation")
     require(s["sessions"].get(role, session) == session and
             all(k == role or v != session for k, v in s["sessions"].items()),
             "Session mismatch or reuse across roles")

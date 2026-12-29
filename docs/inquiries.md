@@ -5,6 +5,10 @@ model and effort. Members keep their own earlier answers across calls. The
 inquiry journal is separate from the completed workflow. Replies cannot issue
 work or change approval.
 
+When [duplicating a team](duplicate.md), select a role to continue its latest
+verified conversation, including any settled follow-ups. Existing request IDs
+and replies remain available from the original team.
+
 ## Ask and reconnect
 
 Run on the team host under the project account. Replace TEAM with the team
@@ -69,8 +73,11 @@ native handles, captures and private proofs on the host.
 2. Install `TEAM/inquiry/kit/manifest.json` and create the journal once with
    `Inquiries.create(folder, release, plan)`. Use `TEAM/inquiry/state` and
    the manifest SHA-256. Pin the initial receipt and original approval.
-3. Bind a private `TEAM/inquiry/sockets/ROLE.sock` per member. Authenticate the
-   local caller and check isolation and source integrity. Call
+3. Bind a private `TEAM/inquiry/sockets/ROLE.sock` per member. For a dynamic
+   roster the adapter can declare `"endpoint": "shared"` in the manifest and
+   bind `TEAM/ask.sock`. Select the member from the incoming frame, isolate
+   that member's storage and verify the role again at admission.
+   Authenticate the local caller and check source integrity. Call
    `ask.serve_one(connection, db, validate, execute, role=role)`. The v2 frame
    binds exact input, role and the member's last answered request. The owner
    acknowledges after commit. A short journal lock serializes only appends.
