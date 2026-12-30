@@ -11,8 +11,9 @@ one of them has checked and you can trace.
   nobody can tell what happened to a turn, it is held for you and not repeated.
 * **Members that stay.** Every conversation remains available. Ask the reviewer
   a question next week, or give it a seat in the next team with all it remembers.
-* **You stay in charge.** Watch everyone in one timeline. Pause, steer one role,
-  or rerun a single failed turn without the rest of the team noticing.
+* **You stay in charge.** Watch everyone in one timeline. Pause, tell a role
+  something while it works, or rerun a single failed turn without the rest of the
+  team noticing.
 * **Any model or CLI.** You supply one small adapter. The rest is plain Python
   with no dependencies, no service and no database server.
 
@@ -91,6 +92,7 @@ is evidence, or your word, that nothing came of it.
 
 ## More
 
+* [Update a deployment](docs/deploying.md), go back, or move a running cluster in
 * [Follow what the agents say](docs/messages.md), live or as JSON
 * [Use it from Python](docs/library.md), including the journal format
 * `cluster-arc --help` lists every command, and `cluster-arc COMMAND --help` its options
@@ -102,9 +104,3 @@ can write to the directory.
 
 Run the tests with `python3 -m unittest discover -s tests`. They need no network,
 and they run the commands in this documentation.
-
-### Switch a service to another build
-
-For an adapter that runs as a service, [check and select the build](docs/switch.md)
-at a paused checkpoint. The same command can select an existing build again or
-return to a previous one without rewinding work.

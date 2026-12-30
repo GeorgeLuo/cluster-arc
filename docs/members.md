@@ -24,6 +24,14 @@ answer arrives even if your connection drops.
 * `--no-wait` returns as soon as the question is recorded.
 * Questions to one member are answered in order. Different members answer at the
   same time and do not wait for each other.
+* While a member works on a question, `cluster-arc note JOB ROLE` adds to that question.
+  The member reads it before the answer counts.
+* `cluster-arc interrupt JOB ROLE` stops the question. If the adapter confirms it, the
+  question ends without an answer, `answer` exits with code 4, and the next question
+  begins in the same conversation. If a note waits, the member goes on with it instead.
+  You can [name the turn](teams.md#reach-exactly-one-turn-once) in both cases.
+* `cluster-arc answer JOB ID --json` tells the whole story of one question, with every
+  attempt at it, however many others came later.
 * `cluster-arc status JOB` lists the members and the questions that still wait for an
   answer.
 

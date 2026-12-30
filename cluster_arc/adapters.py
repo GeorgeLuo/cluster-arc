@@ -9,10 +9,11 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import types
 
 from . import process
 from .checks import fields
-from .records import Hold, canonical, digest, decode, hashfile, load, put, read, require
+from .records import Hold, canonical, digest, decode, hashfile, load, put, read, require, sha
 
 PACKAGE = Path(__file__).resolve().parent
 
@@ -33,6 +34,28 @@ class Turn:
     code: str               # reply code for the decision line
     folder: Path            # private evidence of this attempt, with the turn as request.json
     work: Path              # shared working directory
+    inbox: Path             # JSON Lines, what arrives for this attempt while it runs
+
+
+class Inbox:
+    """Read notes and interrupts for a running attempt, in the order in which they came.
+
+    A note is a row like {"id": "n3", "at": …, "text": …}. An interrupt has
+    "interrupt": true in place of a text.
+    """
+
+    def __init__(self, turn):
+        self.path, self.offset = turn.inbox, 0
+
+    def new(self):
+        """Return the rows since the last call. An unfinished row waits for the next one."""
+        if not self.path.exists():
+            return []
+        with self.path.open("rb") as stream:
+            stream.seek(self.offset)
+            whole, _, _ = stream.read().rpartition(b"\n")
+        self.offset += len(whole) + 1 if whole else 0
+        return [decode(row) for row in whole.splitlines()]
 
 
 @dataclass(frozen=True)
@@ -47,6 +70,9 @@ class Done:
     tasks: dict | None = None   # worker tasks, when choice is assign
     resolved: dict | None = None    # operator notes this turn settled, with evidence
     proof: dict | None = None
+    heard: tuple = ()           # IDs of notes that reached the agent before this answer
+    until: str = "all"          # with assign or wait, "any" continues after the next return
+    told: dict | None = None    # notes for workers that are still at work
 
 
 @dataclass(frozen=True)
@@ -57,6 +83,7 @@ class Continue:
     usage: dict | None = None
     position: object = None
     proof: dict | None = None
+    heard: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -69,6 +96,7 @@ class Limited:
     position: object = None
     usage: dict | None = None
     proof: dict | None = None
+    heard: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -83,10 +111,23 @@ class Unsent:
     session: str | None = None  # an empty conversation it opened, to be discarded
 
 
+@dataclass(frozen=True)
+class Refused:
+    """Proof that the provider turned the attempt away before any work, until someone acts.
+
+    A missing sign-in is an example. The turn is held with this reason, and never
+    sent again without an operator.
+    """
+    reason: str                 # shown to the operator
+    proof: dict | None = None
+    session: str | None = None  # the conversation that already has this input, if any
+    position: object = None
+
+
 class Adapter:
     """Subclass this in a file and name the class Adapter. Only run is required."""
 
-    files = ()  # other files next to the adapter that belong to its release
+    files = ()  # other files that belong to its release, besides the modules it imports
 
     def __init__(self, root):
         self.root = root                # the job directory
@@ -108,7 +149,12 @@ class Adapter:
         """
 
     def interrupt(self, turn, force):
-        """Stop a running attempt. It is then held until someone settles or drops it."""
+        """Ask a running attempt to stop. Return at once and do not wait for the end.
+
+        This may be called from another process than run, and more than once for the
+        same attempt. The job stands still meanwhile, so it cannot hit the next one.
+        Continue as the outcome proves that it stopped with its conversation intact.
+        """
         raise Hold("This adapter cannot interrupt a running turn")
 
     def meter(self, profile):
@@ -138,14 +184,23 @@ def request(turn):
     """The JSON form of a turn, for programs and people."""
     data = asdict(turn)
     return data | dict(prompt=turn.prompt.decode(), choices=list(turn.choices),
-                       folder=str(turn.folder), work=str(turn.work))
+                       folder=str(turn.folder), inbox=str(turn.inbox), work=str(turn.work))
+
+
+RESULTS = {"done": Done, "continue": Continue, "limited": Limited, "refused": Refused}
+
+
+def returned(result, key):
+    """Write a result in the JSON form that outcome reads."""
+    status = next(name for name, kind in RESULTS.items() if isinstance(result, kind))
+    return {name: value for name, value in asdict(result).items() if value is not None} | dict(
+        id=key, status=status)
 
 
 def outcome(value, turn):
     """Read a JSON return. The status is done unless it says otherwise."""
     require(type(value) is dict and value.get("id") == turn.id, "This return is for another attempt")
-    kinds = {"done": Done, "continue": Continue, "limited": Limited}
-    kind = kinds.get(value.get("status", "done"))
+    kind = RESULTS.get(value.get("status", "done"))
     require(kind, "Unknown return status")
     data = {k: v for k, v in value.items() if k not in ("id", "status")}
     fields(data, [f.name for f in members(kind) if f.default is MISSING],
@@ -176,7 +231,8 @@ class Command(Adapter):
 
     It reads one JSON request from standard input. Each line it prints is JSON,
     either {"say": "progress"} or the return. The program outlives its driver,
-    so a restarted driver picks the result up.
+    so a restarted driver picks the result up. When it is interrupted with SIGTERM,
+    it can still print a return with the status continue.
     """
 
     def run(self, turn, say):
@@ -184,8 +240,12 @@ class Command(Adapter):
         require(type(argv) is list and argv and all(type(part) is str for part in argv),
                 "The profile needs a command, given as a list")
         process.start(turn.folder, argv, stdin=canonical(request(turn)) + b"\n", cwd=turn.work)
+        answer = None
         for line in process.lines(turn.folder):
+            if answer:
+                say(answer)     # Something followed, so it was progress, whatever it was called.
             row = decode(line)
+            answer = row.get("text") if type(row) is dict else None
             if type(row) is dict and row.keys() == {"say"}:
                 say(row["say"])
         return self.inspect(turn)
@@ -210,33 +270,56 @@ def package_release():
 
 
 def load_adapter(name, root):
-    """Load an adapter and return (object, stored name, release digest).
+    """Load an adapter and return (object, stored name, the files that make up the release).
 
-    The release covers this package and the adapter's files. A job refuses other
-    code until an operator upgrades it.
+    These are the files of this package and of the adapter with their digests. A job
+    refuses other code until an operator upgrades it.
     """
     if isinstance(name, Adapter):
         stored = "python:" + type(name).__qualname__
-        return name, stored, digest([package_release(), stored])
+        return name, stored, [package_release(), stored]
     if name in ("files", "command", "demo"):
         from .demo import Demo
         kind = {"files": Files, "command": Command, "demo": Demo}[name]
-        return kind(root), name, digest([package_release(), name])
+        return kind(root), name, [package_release(), name]
     require(not name.startswith("python:"),
             "This job was created from Python. Open it there with the same adapter")
     path = Path(name).resolve()
-    require(path.is_file() and path.stat().st_uid in (0, os.geteuid())
-            and not path.stat().st_mode & 0o022, "Use an adapter file that only you can change")
-    spec = importlib.util.spec_from_file_location("cluster_arc_adapter", path)
+    module, used = _import(path)
+    kind = getattr(module, "Adapter", None)
+    require(isinstance(kind, type) and issubclass(kind, Adapter) and kind is not Adapter,
+            "The file must define its own class named Adapter")
+    pins = {extra.relative_to(path.parent).as_posix(): hashfile(extra)
+            for extra in (*used, *(path.parent / extra for extra in kind.files))}
+    return kind(root), str(path), [package_release(), pins]
+
+
+def _import(path):
+    """Import an adapter and return it with all files that it brought along.
+
+    The files next to it form a package, so `from .helper import x` works. Each
+    path has a package of its own. Two versions never share a helper that way.
+    """
+    package = "cluster_arc_adapter_" + sha(str(path).encode())[:16]
+    ours = lambda: [name for name in sys.modules if name == package or name.startswith(package + ".")]
+    for name in ours():
+        del sys.modules[name]
+    _yours(path)
+    sys.modules[package] = types.ModuleType(package)
+    sys.modules[package].__path__ = [str(path.parent)]
+    spec = importlib.util.spec_from_file_location(f"{package}.{path.stem}", path)
     require(spec and spec.loader, "The adapter is not a Python file")
-    module = importlib.util.module_from_spec(spec)
+    module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
     previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
     try:
         spec.loader.exec_module(module)
     finally:
         sys.dont_write_bytecode = previous
-    kind = getattr(module, "Adapter", None)
-    require(isinstance(kind, type) and issubclass(kind, Adapter) and kind is not Adapter,
-            "The file must define its own class named Adapter")
-    pins = {extra: hashfile(path.parent / extra) for extra in (path.name, *kind.files)}
-    return kind(root), str(path), digest([package_release(), pins])
+    files = (getattr(sys.modules[name], "__file__", None) for name in ours())
+    return module, sorted({_yours(Path(file)) for file in files if file})
+
+
+def _yours(path):
+    require(path.is_file() and path.stat().st_uid in (0, os.geteuid())
+            and not path.stat().st_mode & 0o022, "Use an adapter file that only you can change")
+    return path

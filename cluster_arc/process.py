@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 
 from .records import Hold, busy, load, put, require
 
@@ -83,6 +84,27 @@ def lines(folder, *, poll=0.1):
 
 
 def interrupt(folder, *, force=False):
-    """Signal the program and everything in its process group."""
-    require(running(folder) and (folder / "pid.json").exists(), "The program is not running")
-    os.killpg(load(folder / "pid.json")["pid"], signal.SIGKILL if force else signal.SIGTERM)
+    """Signal the program and everything in its process group.
+
+    Many programs take a second signal as an order to quit without an answer. So a repeat
+    does nothing, unless it adds force or the first one was cut off before the signal.
+    """
+    begun, pid = folder / "begun.json", folder / "pid.json"
+    for _ in range(100):
+        if pid.exists() or begun.exists() and not running(folder):
+            break
+        time.sleep(0.05)    # Its driver may be just about to start it.
+    require(begun.exists(), "The program has not begun yet. Repeat the command")
+    require(running(folder) and pid.exists(), "The program is not running")
+    note = folder / "interrupted.json"
+    if not force and note.exists() and load(note).get("sent"):
+        return
+    put(note, dict(forced=force, sent=False), change=True)
+    with suppress(ProcessLookupError):      # It ended by itself a moment ago.
+        os.killpg(load(pid)["pid"], signal.SIGKILL if force else signal.SIGTERM)
+    put(note, dict(forced=force, sent=True), change=True)
+
+
+def interrupted(folder):
+    """Whether the program ended after someone asked for it, and not by itself."""
+    return (folder / "interrupted.json").exists() and not running(folder)

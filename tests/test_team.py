@@ -1,4 +1,5 @@
 """Dispatch, parallel work, stops, corrections and independent approval."""
+import threading
 import unittest
 
 from cluster_arc import Done, Hold, Job
@@ -320,9 +321,11 @@ class Running(JobTest):
         self.assertIn(str(path).encode(), self.agents.of("lead")[1].prompt)
 
     def test_a_stop_as_the_lead_and_the_arbiter_see_it(self):
+        both = threading.Barrier(2, timeout=60)
         job = self.job(TEAM, {("lead", 1): done("assign", workers=("ann", "bob")),
-                              ("ann", 1): done("stop", "The rules contradict each other."),
-                              ("bob", 1): lambda turn: OSError("lost")})
+                              ("ann", 1): lambda turn: (both.wait(), done(
+                                  "stop", "The rules contradict each other.")(turn))[1],
+                              ("bob", 1): lambda turn: (both.wait(), OSError("lost"))[1]})
         job.run()
         job.drop("bob", "It hung")
         self.assertEqual(job.run()["phase"], "approved")

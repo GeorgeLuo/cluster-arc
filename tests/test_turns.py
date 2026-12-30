@@ -7,7 +7,7 @@ from cluster_arc.flow import Flow
 from cluster_arc.journal import EMPTY
 from cluster_arc.records import Hold, digest
 from cluster_arc.team import Team
-from cluster_arc.turns import CORRECTIONS, code, open_notes, reset_at
+from cluster_arc.turns import CORRECTIONS, code, late_notes, reset_at, standing
 from support import DESK, FLOW, TEAM, plan
 
 RULES = {"flow": Flow, "team": Team, "desk": Desk}
@@ -41,7 +41,7 @@ class Machine:
         about = dict(snapshot=self.s["snapshot"] if role == "arbiter" else None) if (
             self.rules.kind == "team") else {}
         self("issue", role=role, request=digest(["request", self.s["seq"]]),
-             notes=open_notes(self.s, role), **about)
+             notes=standing(self.s, role, None), **about)
         return role
 
     def start(self, role):
@@ -59,12 +59,11 @@ class Machine:
         if choice:
             data["choice"] = choice
         if turn["kind"] in ("decision", "work"):
-            others = [t for r, t in self.s["active"].items() if r != role
-                      and not (choice == "stop" and t["status"] in ("issued", "limited"))]
-            data["snapshot"] = None if others else (
+            ended = self.rules.idle(self.s) if turn["kind"] == "work" and choice == "stop" else ()
+            data["snapshot"] = None if self.s["active"].keys() - {role, *ended} else (
                 self.s["snapshot"] if role == "arbiter" else digest(["work", self.s["seq"]]))
         if choice == "assign":
-            data["tasks"] = {w: dict(request=digest(["task", w]), notes=open_notes(self.s, w))
+            data["tasks"] = {w: dict(request=digest(["task", w]), notes=standing(self.s, w, None))
                              for w in changes.pop("workers", ["writer"])}
         self("settle", **(data | changes))
 
@@ -332,6 +331,13 @@ class Lifecycle(unittest.TestCase):
         self.refuse(m, "configure", plan=plan(FLOW, steps__draft__next={"ok": "done"}))
         m("configure", plan=plan(FLOW, steps__check__next={"pass": "done"}))
 
+    def test_a_question_id_is_used_once(self):
+        """Job.ask recognizes a repeated question before this. The journal refuses it in any case."""
+        m = Machine(DESK)
+        question = dict(key="q", role="reviewer", request=digest("q"), profile="default")
+        m("ask", **question)
+        self.assertRaises(Hold, m, "ask", **question)
+
     def test_a_job_opens_once(self):
         self.refuse(self.m, "open", run=digest("again"), adapter="demo", work="/work", plan=FLOW)
         self.refuse(self.m, "invent", role="author")
@@ -376,9 +382,17 @@ class Walk(unittest.TestCase):
             if turn["status"] == "issued":
                 yield lambda role=role: m.start(role)
             if turn["status"] in ("running", "held"):
-                yield lambda role=role, c=choice: m.settle(role, c)
+                more = {}
+                if choice in ("assign", "wait"):
+                    more = dict(until="any") if rng.random() < .6 else {}
+                    more |= dict(told={turn["busy"][0]: digest(rng.random())}) if turn["busy"] else {}
+                if choice == "assign":
+                    more["workers"] = rng.sample(["ann", "bob", "cy"], 2)
+                yield lambda role=role, c=choice, more=more: m.settle(role, c, **more)
             if turn["status"] == "limited":
                 yield lambda role=role: m.release(role, 2000)
+            if turn.get("interrupted"):
+                yield lambda role=role: m("cancel", **m.answer(role))
 
     def options(self, m, rng):
         """Propose any event that might be legal now, and some that never are."""
@@ -392,8 +406,10 @@ class Walk(unittest.TestCase):
             role = rng.choice(sorted(rules.members(s)) or ["nobody"])
             yield lambda: m("ask", key=f"q{rng.randrange(40)}", role=role, request=digest(rng.random()),
                             profile="default")
-        elif s["turns"]:
+        if s["turns"]:
             yield lambda: m("note", role=rng.choice(sorted(s["turns"])), text=digest(rng.random()))
+            yield lambda: m("note", role=rng.choice(sorted(s["turns"])), text=digest(rng.random()),
+                            key=f"note-{rng.randrange(30)}", only=True)
         if s["plan"]["kind"] == "desk":
             name = rng.choice(["reviewer", "second", "third"])
             member = {"profiles": {"default": {"model": rng.choice("xy")}}}
@@ -410,6 +426,25 @@ class Walk(unittest.TestCase):
             yield lambda role=role: m.start(role)
             yield lambda role=role, c=choice, w=workers: m.settle(role, c, **(
                 dict(workers=w) if c == "assign" else {}))
+            if role == "lead":
+                busy = m.turn(role).get("busy") or ["nobody"]
+                more = dict(until="any") if rng.random() < .7 else {}
+                if rng.random() < .5:
+                    more["told"] = {rng.choice(busy): digest(rng.random())}
+                yield lambda c=choice, w=workers, more=more: m.settle("lead", c, **(
+                    dict(workers=w) if c == "assign" else {}), **more)
+            yield lambda role=role: m("cancel", **m.answer(role))
+            yield lambda role=role: m("interrupt", **m.at(role), key=f"stop-{rng.randrange(20)}")
+            late = late_notes(s, m.turn(role))
+            some = rng.sample(late, rng.randint(0, len(late)))
+            rest = [key for key in late if key not in some]
+            yield lambda role=role: m("interrupt", **m.at(role))
+            yield lambda role=role, c=choice, heard=some: m.settle(role, c, heard=heard)
+            yield lambda role=role, heard=some, notes=rest: m(
+                "continue", **m.answer(role), request=digest(rng.random()), unreadable=False,
+                notes=notes, heard=heard)
+            yield lambda role=role, notes=late: m.release(role, 2000, request=digest(rng.random()), notes=notes)
+            yield lambda role=role: m.retry(role, proven=False, discard=m.turn(role)["session"], anew=True)
             yield lambda role=role, c=choice: m.settle(role, c, session=stolen)
             yield lambda role=role: m("continue", **m.answer(role), request=digest(rng.random()),
                                       unreadable=rng.random() < .5)
@@ -449,6 +484,18 @@ class Walk(unittest.TestCase):
                     self.assertFalse([t for t in before["active"].values() if t["status"] == "held"])
             for role, kept in m.s["sessions"].items():
                 self.assertEqual(owners.setdefault(kept["id"], role), role, "a conversation moved")
+            for key, note in m.s["notes"].items():
+                self.assertLessEqual({owners[session] for session in note["read"]}, {note["role"]}, "read by another")
+                self.assertEqual(len(set(note["carried"])), len(note["carried"]), "one turn got it twice")
+                gone = set(before["notes"].get(key, {"read": ()})["read"]) - set(note["read"])
+                self.assertFalse(gone, "a conversation forgot it")
+                if note["only"]:
+                    self.assertLessEqual(set(note["carried"]), {note["turn"]}, "it went to another turn")
+            if data.get("tasks"):
+                lead = before["active"]["lead"]
+                for last in filter(None, map(before["latest"].get, data["tasks"])):
+                    self.assertTrue(last["round"] < lead["round"] or last["ended"] < lead["opened"],
+                                    "a report was replaced before the lead saw it")
             if m.s["approval"] and not before["approval"]:
                 stop = m.s["stops"][-1]
                 self.assertEqual((stop["choice"], stop["fault"]), ("candidate", None))
@@ -458,8 +505,12 @@ class Walk(unittest.TestCase):
 
     def test_teams(self):
         sample = plan(TEAM, roles__worker__backup={"model": "other"}, max_turns=None)
-        finished = [self.walk(sample, seed).s["approval"] for seed in range(150)]
-        self.assertGreater(sum(map(bool, finished)), 5, "the walks never reach an approval")
+        walks = [self.walk(sample, seed) for seed in range(200)]
+        self.assertGreater(sum(bool(m.s["approval"]) for m in walks), 5, "the walks never reach an approval")
+        log = [(kind, data) for m in walks for kind, data in m.log]
+        for what in ("until", "told"):
+            self.assertGreater(sum(bool(data.get(what)) for _, data in log), 20, what)
+        self.assertGreater(sum(data.get("choice") == "wait" for _, data in log), 20)
 
     def test_flows(self):
         phases = [self.walk(plan(FLOW, max_turns=None), seed).s["phase"] for seed in range(80)]
@@ -471,7 +522,8 @@ class Walk(unittest.TestCase):
         answered = [item["status"] == "answered" for m in walks for item in m.s["asks"].values()]
         self.assertGreater(sum(answered), 80)
         kinds = {kind for m in walks for kind, _ in m.log}
-        self.assertLessEqual({"enroll", "admit", "retire", "retry", "drop", "release"}, kinds)
+        self.assertLessEqual({"enroll", "admit", "retire", "retry", "drop", "release", "note",
+                              "interrupt", "cancel", "continue"}, kinds)
 
 
 if __name__ == "__main__":

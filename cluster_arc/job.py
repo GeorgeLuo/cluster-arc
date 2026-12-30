@@ -18,15 +18,16 @@ import secrets
 import sys
 import time
 
-from .adapters import Continue, Done, Limited, Running, Turn, Unsent, load_adapter, outcome
+from .adapters import (Adapter, Continue, Done, Limited, Refused, Running, Turn, Unsent, load_adapter,
+                       outcome)
 from .checks import label, name, text
 from .desk import Desk, check_member
 from .flow import Flow
 from .journal import Journal
-from .records import (Hold, Objects, Pending, busy, decode, directory, exclusive, private, put,
-                      require)
+from .records import (Hold, Interrupted, Objects, Pending, busy, canonical, decode, digest, directory,
+                      exclusive, private, put, require, scan)
 from .team import Team
-from .turns import code
+from .turns import bound_notes, code
 
 KINDS = {kind.kind: kind for kind in (Flow, Team, Desk)}
 FOLDERS = ("objects", "turns", "messages", "reports", "adapter")
@@ -99,7 +100,7 @@ class Job:
         for role, (source, member) in carry.items():
             require(kind().accepts(plan, role), f"{role} cannot begin with a conversation here")
             source.conversation(source.state(), member)
-        _, stored, release = load_adapter(adapter, root)
+        _, stored, files = load_adapter(adapter, root)
         directory(root)
         with exclusive(root / "control.lock"):
             require({path.name for path in root.iterdir()} == {"control.lock"},
@@ -124,7 +125,8 @@ class Job:
             if plan["kind"] == "desk":
                 data["plan"] = plan | dict(members={role: _sealed(objects, member) for role, member
                                                     in plan["members"].items()})
-            Journal.create(root / "journal.sqlite", kind(), release, data)
+            # The release is the digest of this list, so the list explains it later on.
+            Journal.create(root / "journal.sqlite", kind(), objects.save(files), data)
         return cls(root, adapter=adapter, **options)
 
     # Reading and changing the journal
@@ -175,8 +177,23 @@ class Job:
 
     def check_release(self):
         """Refuse to act for a job that is pinned to other code."""
-        require(self._load()[2] == self.state()["release"],
-                "This job is pinned to other code. Pause it and run upgrade to accept the change")
+        files, release = self._load()[2], self.state()["release"]
+        if digest(files) != release:
+            changed = self._changes(release, files)
+            raise Hold("This job is pinned to other code" + (f" ({', '.join(changed)})" if changed else "")
+                       + ". Pause it and run upgrade to accept the change")
+
+    def _changes(self, release, files):
+        """Name the files that differ from a pinned release, or None for a job that did not list them."""
+        if not (self.objects.root / release).exists():
+            return None
+
+        def named(package, own):
+            return {f"cluster_arc/{name}": pin for name, pin in package.items()} | (
+                own if type(own) is dict else {f"adapter {own}": own})
+
+        old, new = named(*self.objects.load(release)), named(*files)
+        return sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
 
     def view(self, s, turn):
         """The adapter's view of a turn, with raw handles instead of digests."""
@@ -187,7 +204,8 @@ class Job:
             session=self.objects.read(turn["session"]).decode() if turn["session"] else None,
             position=self.objects.load(kept["position"]) if kept and kept["position"] else None,
             prompt=self.objects.read(turn["request"]), choices=self.rules.choices(s, turn),
-            code=code(turn), folder=self.root / "turns" / turn["id"], work=Path(s["work"]))
+            code=code(turn), folder=self.root / "turns" / turn["id"], work=Path(s["work"]),
+            inbox=self.root / "turns" / turn["id"] / "inbox.jsonl")
 
     # Conversations that move to another job
 
@@ -238,6 +256,42 @@ class Job:
             if path and entry.get("kind") != "ask" and not path.exists():
                 put(path, self.objects.read(entry["report"]))
 
+    def evidence(self, turn, **about):
+        """Save what an event is based on, with the digest of every file of the attempt."""
+        folder = self.root / "turns" / turn["id"]
+        files = scan(folder) if folder.exists() else {}
+        return self.objects.save(dict(about, attempt=turn["id"], files=files))
+
+    def doubt(self, s, turn):
+        """Look again at what justifies another attempt of this turn. Say why it no longer does."""
+        for ground in turn["grounds"]:
+            folder = self.root / "turns" / ground["id"]
+            try:
+                files = self.objects.load(ground["evidence"]).get("files", {})
+                intact = files.items() <= (scan(folder) if folder.exists() else {}).items()
+            except Hold:
+                intact = False
+            if not intact:
+                return f"The evidence of attempt {ground['attempt']} has changed, so nothing is sent again"
+            if ground["attempt"] == turn["attempt"] - 1:
+                earlier = turn | dict(id=ground["id"], attempt=ground["attempt"], status="running")
+                found = self.explain(s, earlier)
+                if isinstance(found, (Done, Running) + ((Continue, Limited) if ground["empty"] else ())):
+                    return f"Attempt {ground['attempt']} was not over or not empty after all"
+        return None
+
+    def post(self, s, note):
+        """Put a new note into the inbox of a running attempt. The journal decides what is unread."""
+        about = s["notes"][note]
+        self._arrive(s, about["role"], dict(id=note, at=about["at"], text=self.objects.read(about["text"]).decode()))
+
+    def _arrive(self, s, role, row):
+        turn = s["active"].get(role)
+        if turn and turn["status"] == "running":
+            path = self.view(s, turn).inbox
+            with open(os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "ab") as out:
+                out.write(canonical(row) + b"\n")
+
     def reports(self):
         """The readable copies. A killed process may leave a hidden, unfinished file among them."""
         return sorted(path for path in (self.root / "reports").iterdir() if path.name[0] != ".")
@@ -264,9 +318,30 @@ class Job:
             s = self.record(journal, s, "resume") if s["paused"] else s
         return self.wake(s)
 
-    def note(self, role, body):
-        """Steer a role. It reads the note with its next new request."""
-        return self._control("note", role=role, text=self.objects.save(_bytes(body, 16 << 10)))
+    def note(self, role, body, *, key=None, turn=None):
+        """Tell a role something. It reads the note before its current turn counts, or with the next one.
+
+        With the number of a turn, the note is for that turn only. With a key of your
+        own the command can be repeated, and the note is still written once.
+        """
+        text = self.objects.save(_bytes(body, 16 << 10))
+        with self.change() as (journal, s):
+            old = s["notes"].get(key) if key is not None else None
+            if old:
+                require((old["role"], old["text"]) == (role, text)
+                        and (old["number"] if old["only"] else None) == turn,
+                        "That ID belongs to another note")
+                return s
+            active = s["active"].get(role)
+            require(turn is None or active and active["number"] == turn,
+                    f"{role} is not at turn {turn}" + (f" but at turn {active['number']}" if active else ""))
+            ended = self.kind == "desk" or self.rules.summary(s)["finished"]
+            require(active or not ended, f"{role} has no unfinished turn. Use ask")
+            about = {} if key is None else dict(key=key)
+            s = self.record(journal, s, "note", role=role, text=text, **about,
+                            **({} if turn is None else dict(only=True)))
+            self.post(s, list(s["notes"])[-1])
+        return s
 
     def clear(self, note, reason):
         return self._control("clear", note=note, evidence=self._vouched(reason))
@@ -279,13 +354,32 @@ class Job:
         type(self.rules).check(plan)
         return self._control("configure", plan=plan)
 
-    def upgrade(self, adapter=None):
-        """Accept the installed code, or another adapter, for a paused job."""
-        self._given, self._loaded = adapter or self._given, None
-        _, stored, release = self._load()
+    def upgrade(self, adapter=None, *, check=False, review=None):
+        """Accept the installed code, or another adapter, for a paused job.
+
+        Reaching this point means that the installed code replays the journal. With
+        check, show what would change. The review in that answer stands for all of it.
+        Given back, it makes sure that exactly this is accepted, and nothing newer.
+        """
+        loaded = _, stored, files = load_adapter(adapter or self.adapter_name, self.root)
+
+        def preview(s):
+            return dict(release=s["release"], installed=digest(files), adapter=stored,
+                        receipt=s["receipt"], checkpoint=self.rules.checkpoint(s))
+
+        if check:
+            s = self.state()
+            return preview(s) | dict(review=digest(preview(s)), changes=self._changes(s["release"], files),
+                                     paused=s["paused"], driver=busy(self.root / "driver.lock"))
+        self._given, self._loaded = adapter or self._given, loaded
         with exclusive(self.root / "driver.lock"), self.change() as (journal, s):
-            return self.record(journal, s, "upgrade", source=s["release"], target=release,
-                               adapter=stored)
+            if review is not None:
+                if review == s["reviewed"]:
+                    return s    # accepted before, and the answer was lost
+                require(review == digest(preview(s)), "This is not what was reviewed. Run upgrade --check again")
+                self.objects.save(preview(s))
+            return self.record(journal, s, "upgrade", source=s["release"], target=self.objects.save(files),
+                               adapter=stored, **({} if review is None else dict(review=review)))
 
     def decide(self, choice, body):
         """Dispatch or approve as the arbiter of a team that leaves the seat to you."""
@@ -302,9 +396,13 @@ class Job:
         if (self.root / "turns" / ("." + turn["id"])).exists():
             return Unsent({"adapter": "never called"})
         try:
-            return self.adapter.inspect(self.view(s, turn))
+            found = self.adapter.inspect(self.view(s, turn))
         except Exception as exc:
-            return exc
+            found = exc
+        if (found is None or isinstance(found, Exception)) and turn["status"] == "held":
+            kept = self.objects.load(turn["held"]).get("outcome")
+            return outcome(kept, self.view(s, turn)) if kept else found
+        return found
 
     def _uncertain(self, role):
         """Find an attempt that has no driver to explain it."""
@@ -328,7 +426,8 @@ class Job:
                 "The attempt still runs" if isinstance(found, Running) else
                 "The evidence shows no usable result. Use retry or drop")
         if check:
-            return dict(role=role, attempt=turn["id"], evidence=type(found).__name__.lower())
+            return dict(role=role, attempt=turn["id"], evidence=type(found).__name__.lower(),
+                        leads_to=Driver(self).check(s, turn, found))
         self.check_release()
         return self.wake(Driver(self).absorb(role, turn["id"], found, strict=True))
 
@@ -338,50 +437,104 @@ class Job:
         The adapter may prove that the attempt did nothing. Otherwise confirmed
         records why you know that it ended and that its effects are dealt with.
         """
+        from .driver import Driver
         s = self.state()
         if role in s["active"]:
             s, turn = self._uncertain(role)
         else:
             _, turn = self.rules.withdraw(s, name(role))
         found = self.explain(s, turn)
-        proven = isinstance(found, Unsent)
+        proven = isinstance(found, (Unsent, Refused))
         require(not isinstance(found, Running), "The attempt still runs. Interrupt it first")
-        if not proven and role in s["active"]:
-            require(not isinstance(found, (Done, Continue, Limited)),
-                    "The evidence holds a result. Use settle, or drop it")
+        if role in s["active"] and isinstance(found, (Done, Continue, Limited)):
+            try:
+                Driver(self).check(s, turn, found)
+            except Hold:
+                pass    # The result is of no use, so your word is enough.
+            else:
+                raise Hold("The evidence holds a result. Use settle, or drop it")
         require(proven or confirmed,
                 "Nothing proves that this attempt had no effect. Confirm it yourself, or drop it")
         if check:
-            return dict(role=role, attempt=turn["id"], evidence="unsent" if proven else "confirmed")
-        # Taking a result back also takes back the conversation it opened.
+            return dict(role=role, attempt=turn["id"],
+                        evidence=type(found).__name__.lower() if proven else "confirmed")
+        if proven and role in s["active"]:
+            return self.wake(Driver(self).absorb(role, turn["id"], found, strict=True))
+        # Taking a result back also takes back the conversation that this turn opened.
         opened = turn["session"] if role not in s["active"] and turn["fresh"] else None
-        data = self.unsent(found) if proven else dict(
-            evidence=self._vouched(confirmed), proven=False, discard=opened)
+        data = self.unsent(turn, found) if proven else dict(
+            self._discard(turn, opened), evidence=self._vouched(confirmed), proven=False)
         return self.wake(self._control("retry", role=role, id=turn["id"], **data))
 
-    def unsent(self, found):
+    def unsent(self, turn, found):
         """What to record about an attempt that provably did nothing."""
-        return dict(evidence=self.objects.save(dict(proof=found.proof)), proven=True,
-                    discard=self.objects.save(found.session) if found.session else None)
+        opened = found.session if isinstance(found, Unsent) else None
+        return dict(self._discard(turn, opened and self.objects.save(opened)), proven=True,
+                    evidence=self.evidence(turn, proof=found.proof))
+
+    @staticmethod
+    def _discard(turn, session):
+        """What a retry gives up. It repeats the last request, but some turns have to start over."""
+        over = turn["status"] == "settled" or session is not None and session == turn["session"]
+        return dict(discard=session) | (dict(anew=True) if over and turn["request"] != turn["task"] else {})
 
     def drop(self, role, reason):
         """Give up on an attempt. The job goes on from its current state."""
-        s = self.state()
+        from .driver import Driver
+        s, text = self.state(), self._vouched(reason)
         turn = s["active"].get(name(role))
         if not turn or turn["status"] != "limited":
             s, turn = self._uncertain(role)
-            require(not isinstance(self.explain(s, turn), Running),
-                    "The attempt still runs. Interrupt it first")
-        return self.wake(self._control("drop", role=role, id=turn["id"],
-                                       evidence=self._vouched(reason)))
+            found = self.explain(s, turn)
+            require(not isinstance(found, Running), "The attempt still runs. Interrupt it first")
+            if turn.get("interrupted") and isinstance(found, Continue):
+                return self.wake(Driver(self).cancel(role, turn["id"], found, reason))
+        with self.change() as (journal, s):
+            s = self.record(journal, s, "drop", role=role, id=turn["id"], evidence=text)
+            for key in bound_notes(s, turn):
+                s = self.record(journal, s, "clear", note=key, evidence=text)
+        return self.wake(s)
 
-    def interrupt(self, role, *, force=False):
-        """Stop a running attempt. Its driver then holds it."""
-        s = self.state()
-        turn = s["active"].get(name(role))
-        require(turn and turn["status"] == "running", "This role has no running attempt")
-        self.adapter.interrupt(self.view(s, turn), force)
-        return s
+    def interrupt(self, role, *, force=False, key=None, turn=None):
+        """Stop a running attempt. It goes on with the notes that wait for it, or ends.
+
+        A question ends as interrupted. Other work is held until someone decides. With
+        a key of your own the command can be repeated. It then reaches the same attempt
+        again, or none if that one is over.
+        """
+        adapter = self.adapter
+        # The lock stays closed until the adapter is done. So nothing can end this attempt in the
+        # journal, or begin the next one, while the adapter reaches for it.
+        with self.change() as (journal, s):
+            found = s["active"].get(name(role))
+            running = found is not None and found["status"] == "running"
+            old = s["interrupts"].get(key) if key is not None else None
+            if old:
+                require(old["role"] == role and turn in (None, old["number"]),
+                        "That ID belongs to another interrupt")
+                if not running or found["id"] != old["id"]:
+                    return s
+            else:
+                require(running, "This role has no running attempt")
+                require(turn in (None, found["number"]),
+                        f"{role} is not at turn {turn} but at turn {found['number']}")
+                require(getattr(adapter.interrupt, "__func__", None) is not Adapter.interrupt,
+                        "This adapter cannot interrupt a running turn")
+                s = self.record(journal, s, "interrupt", role=role, id=found["id"],
+                                **({} if key is None else dict(key=key)))
+            if force or not old:
+                self._arrive(s, role, dict(id=key, at=s["active"][role]["interrupted"], interrupt=True,
+                                           force=force))
+            try:
+                adapter.interrupt(self.view(s, found), force)
+            except Hold:
+                # An attempt that has just ended by itself needs no interruption. One that has not
+                # begun does, as long as there is a driver that may be about to begin it.
+                over = (Done, Continue, Limited, Refused) + (
+                    () if busy(self.root / "driver.lock") else (Unsent,))
+                if not isinstance(self.explain(s, found), over):
+                    raise
+        return self.wake(s)
 
     def restore(self):
         """Put the working directory back to the last snapshot and keep what it replaces."""
@@ -423,6 +576,8 @@ class Job:
             if item["status"] == "answered":
                 return self.objects.read(item["answer"]).decode()
             require(item["status"] != "dropped", "This question was dropped")
+            if item["status"] == "interrupted":
+                raise Interrupted("This question was interrupted. There is no answer")
             turn = s["active"].get(item["role"])
             held = turn and turn["status"] == "held"
             require(not held or not wait, f"{item['role']} is held. Use settle, retry or drop")

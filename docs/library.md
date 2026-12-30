@@ -29,7 +29,8 @@ views are in `cluster_arc.views`. `duplicate(source, target, goal, carry=…)` s
 next team.
 
 Two exceptions matter. `Hold` means that a person or evidence is needed. `Pending` means
-that nothing is wrong and somebody else is busy, or an answer has not arrived.
+that nothing is wrong and somebody else is busy, or an answer has not arrived. `answer`
+raises `Interrupted`, a kind of `Hold`, for a question that was stopped.
 
 ## A job directory
 
@@ -70,9 +71,21 @@ python3 read.py
 ```
 
 Every kind of job uses `open`, `ask`, `start`, `settle`, `continue`, `limit`, `release`,
-`hold`, `retry`, `drop`, `pause`, `resume` and `upgrade`. Flows and teams add `issue`,
-`note`, `clear` and `configure`. A team also has `decide` and `restore`, and a desk has
-`enroll`, `admit` and `retire`. `turns.py` holds the life of a turn that they all share.
+`interrupt`, `cancel`, `hold`, `retry`, `drop`, `note`, `clear`, `pause`, `resume` and
+`upgrade`. Flows and teams add `issue` and `configure`. A team also has `decide` and
+`restore`, and a desk has `enroll`, `admit` and `retire`. `turns.py` holds the life of a turn
+that they all share.
+
+## What stays the same between versions
+
+A later version replays every journal since 0.2.0 to the same state, or refuses it. The
+directory `tests/journals` holds journals of each version, and the tests replay them all. New
+behaviour therefore comes as a new event or a new optional field. An older version refuses
+what it does not know, so it can never misread a job.
+
+The commands with their options and fields, the adapter contract and the modules below are
+the other part that deployments rely on. `tests/surface.txt` lists them. A change there is a
+change for everyone who runs this.
 
 ## Smaller tools
 

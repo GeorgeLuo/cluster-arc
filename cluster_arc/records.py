@@ -16,6 +16,10 @@ class Hold(Exception):
     """Something needs an operator or verified evidence before work can go on."""
 
 
+class Interrupted(Hold):
+    """An operator stopped this work, and that is verified. There will be no answer."""
+
+
 class Pending(Exception):
     """Nothing is wrong. Another owner is busy or a result has not arrived yet."""
 
@@ -86,10 +90,14 @@ def load(path):
     return decode(read(path))
 
 
+def _content(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def hashfile(path):
     _regular(path)
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    return _content(path)
 
 
 def syncdir(folder):
@@ -163,9 +171,20 @@ def copy(source, target, *, mode=0o400):
     return hashfile(target)
 
 
+def holds(stream, path):
+    """Whether a locked stream is still the file that others would lock."""
+    try:
+        return os.path.samestat(os.fstat(stream.fileno()), path.lstat())
+    except FileNotFoundError:
+        return False
+
+
 @contextlib.contextmanager
 def exclusive(path, *, wait=False):
-    """Hold a process lock. Without wait a busy lock is Pending, never a queue."""
+    """Hold a process lock. Without wait a busy lock is Pending, never a queue.
+
+    A lock file that was replaced meanwhile protects nothing, so it is refused.
+    """
     require(path.parent.resolve() == path.parent and not path.is_symlink()
             and (not path.exists() or path.is_file()), f"Unsafe lock {path.name}")
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -174,6 +193,7 @@ def exclusive(path, *, wait=False):
             fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as exc:
             raise Pending(f"Another process holds {path.name}") from exc
+        require(holds(stream, path), f"The lock {path.name} was replaced")
         yield stream
 
 
@@ -190,20 +210,26 @@ def busy(path):
 
 
 def scan(root, ignore=("__pycache__",)):
-    """Describe a tree by content. Links are recorded by target and never followed."""
+    """Describe a tree by content. Links are recorded by target and never followed.
+
+    Ignored names are skipped wherever they appear, with everything below them.
+    """
     require(root.resolve() == root and root.is_dir(), f"Invalid directory {root.name}")
-    entries = {}
-    for path in sorted(root.rglob("*")):
-        relative = path.relative_to(root)
-        if any(part in ignore for part in relative.parts):
-            continue
-        info, name = path.lstat(), relative.as_posix()
-        if stat.S_ISLNK(info.st_mode):
-            entries[name] = {"link": os.readlink(path)}
-        elif stat.S_ISREG(info.st_mode):
-            entries[name] = {"sha256": hashfile(path), "exec": bool(info.st_mode & 0o100)}
-        else:
-            require(stat.S_ISDIR(info.st_mode), f"Unsupported file {name}")
+    entries, folders = {}, [("", root)]
+    while folders:
+        above, folder = folders.pop()
+        with os.scandir(folder) as found:
+            for entry in found:
+                if entry.name in ignore:
+                    continue
+                name, mode = above + entry.name, entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISLNK(mode):
+                    entries[name] = {"link": os.readlink(entry.path)}
+                elif stat.S_ISREG(mode):
+                    entries[name] = {"sha256": _content(entry.path), "exec": bool(mode & 0o100)}
+                else:
+                    require(stat.S_ISDIR(mode), f"Unsupported file {name}")
+                    folders.append((name + "/", entry.path))
     return entries
 
 
@@ -258,19 +284,30 @@ class Objects:
             self.write(entry, root / name, writable=writable)
 
     def reset(self, key, root, kept, ignore=("__pycache__",)):
-        """Make a tree match a saved one. Whatever differs moves to kept first."""
+        """Make a tree match a saved one. Whatever differs moves to kept first.
+
+        Ignored names are not in the saved tree, so nothing happens to them.
+        """
         wanted, present = self.load(key), scan(root, ignore)
         changed = sorted(name for name in wanted.keys() | present.keys()
                          if wanted.get(name) != present.get(name))
         if changed:
             kept.mkdir(mode=0o700)
-        for name in filter(present.__contains__, changed):
+
+        def move(name):
             (kept / name).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             shutil.move(root / name, kept / name)
-        for folder, _, _ in os.walk(root, topdown=False):
-            if folder != str(root) and not os.listdir(folder):
-                os.rmdir(folder)
+
+        for name in filter(present.__contains__, changed):
+            move(name)
+            # Folders that this leaves empty go too. Any other folder stays.
+            folder = (root / name).parent
+            while folder != root and not os.listdir(folder):
+                folder.rmdir()
+                folder = folder.parent
         for name in filter(wanted.__contains__, changed):
+            if os.path.lexists(root / name):    # a folder took the place of a file
+                move(name)
             self.write(wanted[name], root / name)
         require(scan(root, ignore) == wanted, "The files are changing. Try again when they are quiet")
         return changed

@@ -1,4 +1,5 @@
 """Questions to retained conversations: idempotent, ordered and independent."""
+import threading
 import time
 import unittest
 
@@ -66,6 +67,16 @@ class Questions(JobTest):
         self.assertEqual(job.answer("b"), "reviewer heard: Next?")
         self.assertRaises(Hold, job.answer, "a")
         self.assertRaises(Hold, job.answer, "unknown")
+
+    def test_any_number_of_members_answers_at_the_same_time(self):
+        names = [f"m{i}" for i in range(7)]
+        together = threading.Barrier(len(names))    # Nobody gets past it alone.
+        job = self.job(plan(DESK, members={name: DESK["members"]["reviewer"] for name in names}),
+                       {name: lambda turn: (together.wait(10), echo(turn))[1] for name in names})
+        for name in names:
+            job.ask(name, b"All here?", key=name)
+        job.run()
+        self.assertEqual([job.answer(name) for name in names], [f"{name} heard: All here?" for name in names])
 
     def test_named_profiles_share_one_conversation(self):
         job = self.desk()
@@ -245,7 +256,7 @@ class Membership(JobTest):
         m("ask", key="q", role="second", request=digest("q"), profile="default")
         m.start("second")
         self.assertRaises(Hold, m.settle, "second", session=digest("a"))
-        self.assertRaises(Hold, m, "note", role="second", text=digest("steer"))
+        self.assertRaises(Hold, m, "note", role="reviewer", text=digest("has no question"))
         self.assertRaises(Hold, m.rules.role, m.s, "nobody")
         self.assertRaises(Hold, Machine, plan(DESK, members=["reviewer"]))
 

@@ -13,7 +13,9 @@ goal ─> arbiter ──dispatch──> lead ──tasks──> workers
    round.
 2. The **lead** splits it into tasks for named workers. Workers run in parallel
    and share one working directory. The lead continues when all have returned. It
-   can assign more, propose the result as a candidate, or stop.
+   can assign more, propose the result as a candidate, or stop. It can also ask to
+   continue as soon as one worker is back. Then it gives that worker its next task,
+   or tells the others what was found, while they are still at work.
 3. A **worker** does one task and reports. If the task cannot be done as asked it
    stops, which closes the round for everyone.
 4. The arbiter judges the candidate or the stop against the files. Only a
@@ -75,7 +77,9 @@ The plan describes the three roles.
   `ARC APPROVE 1f0c9a7be254`. A line quoted from a report decides nothing.
 
 The harness checks order and identity. Whether a report is true is for the arbiter
-to find out, so give it access to the files and ask it for evidence.
+to find out, so give it access to the files and ask it for evidence. The arbiter does not
+have to be a model. With the [`command` adapter](adapters.md#any-program---adapter-command) a
+script that runs your checks can send the work back until they pass.
 
 ## Steer a running team
 
@@ -87,9 +91,45 @@ cluster-arc notes steered
 cluster-arc clear steered n1 "The dispatch says so now"
 ```
 
-A note goes into every new request for that role until you `clear` it or the role
-reports it as settled. It never interrupts a turn that is already running. `notes`
-shows whether a note is still waiting.
+A role reads a note before its current turn counts. If it is at work, its answer goes
+back once with the note, and only the answer after that is used. If it is idle, the note
+is part of its next request. Each conversation gets a note once. Should the role start a
+new conversation, it gets all open notes again, so `clear` those that no longer apply.
+
+A long turn does not have to end first. Some adapters
+[pass notes on](adapters.md#talk-to-a-running-agent) to an agent at work. With
+any adapter that can stop a turn, write the note and then use
+`cluster-arc interrupt JOB ROLE`. The role goes on at once, with what you told it.
+
+### Reach exactly one turn, once
+
+By the time you have typed a command, the turn you meant may be over. Both `note` and
+`interrupt` take the number of the turn, which `status` shows, and an ID of your own.
+
+```console
+$ echo "Use the other file." | cluster-arc note steered writer --turn 3 --id other-file
+$ cluster-arc interrupt steered writer --turn 3 --id stop-3
+$ cluster-arc notes steered --id stop-3
+{"interrupt": "stop-3", "role": "writer", "turn": 3, "state": "interrupted", "verified": true, …}
+```
+
+* With `--turn`, a command for a turn that is over is refused. A note for one turn is read
+  in that turn or not at all.
+* With `--id`, you can repeat a command whose output you lost. The note is still written
+  once, and an interrupt never reaches a later attempt.
+* `notes` shows what became of each note and interrupt, with the receipts that prove it.
+
+| State of a note | Meaning |
+| --- | --- |
+| `waiting` | Recorded. It is read before the current turn counts, or with the next one. |
+| `sent` | It is in the current request. The role has not answered since. |
+| `read` | The conversation that has it has answered. |
+| `closed` | The role reported it as settled, its turn is over, or you cleared it. |
+| `expired` | It was for one turn, which ended first. |
+
+An interrupt is `requested` until its attempt ends. It is `interrupted` only if the adapter
+confirms that, and `completed first` if the answer was faster. If the turn is `held`, you decide
+how it goes on, and `verified` says whether the adapter confirmed the stop.
 
 `pause` lets running turns finish and starts nothing new. `resume` goes on.
 `drain` pauses and returns when the running turns have finished. While a job is

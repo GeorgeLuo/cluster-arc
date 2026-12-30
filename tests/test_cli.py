@@ -156,7 +156,8 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.json("notes", "flow", "editor")["text"], "Be strict.")
         self.assertEqual(self.run_cli("notes", "flow", "author"), "")
         self.json("clear", "flow", "n1", "Changed my mind")
-        self.assertEqual(self.json("notes", "flow")["state"], "closed by operator")
+        self.assertEqual((self.json("notes", "flow")["state"], self.json("notes", "flow")["about"]),
+                         ("closed", "by operator"))
         self.assertTrue(self.json("drain", "flow")["paused"])
         changed = plan(FLOW, max_turns=1)
         Path("changed.json").write_text(json.dumps(changed))
@@ -185,6 +186,61 @@ class Terminal(unittest.TestCase):
         self.json("upgrade", "flow", "--adapter", "demo")
         self.json("resume", "flow")
         self.assertEqual(self.json("run", "flow")["state"], "finished")
+
+    def test_steering_and_stopping_one_turn(self):
+        """The agent waits until it is told to stop, and then says that it did."""
+        Path("agent.py").write_text(
+            "import json, signal, sys, time\n"
+            "turn = json.load(sys.stdin)\n"
+            "back = dict(id=turn['id'], session=turn['session'] or 's', profile=turn['profile'])\n"
+            "def stop(*_): print(json.dumps(back | dict(status='continue')), flush=True); sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "print(json.dumps({'say': 'ready'}), flush=True)\n"
+            "if 'Wait' in turn['prompt'] and 'Enough' not in turn['prompt']: time.sleep(60)\n"
+            "print(json.dumps(back | dict(text='I read: ' + turn['prompt'].splitlines()[-1 if 'Enough' in turn['prompt'] "
+            "else 0])))\n")
+        member = {"profiles": {"default": {"command": [sys.executable, str(self.base / "agent.py")]}}}
+        Path("live.json").write_text(json.dumps({"kind": "desk", "members": {"reviewer": member}}))
+        self.create("live", adapter="command")
+
+        def begun(count):
+            for _ in range(1000):
+                rows = [json.loads(line) for line in self.run_cli("messages", "live", "--json").splitlines()]
+                if sum(row["text"] == "ready" for row in rows) >= count:
+                    return
+                time.sleep(0.02)
+            self.fail("the agent did not begin")
+
+        for key, text in (("one", b"Wait here."), ("two", b"Then this.")):
+            self.json("ask", "live", "reviewer", "--id", key, "--no-wait", stdin=text)
+        begun(1)
+        self.assertEqual(self.json("status", "live")["active"]["reviewer"]["number"], 1)
+        self.assertIn("not at turn 2 but at turn 1", self.refused("interrupt", "live", "reviewer", "--turn", "2"))
+        self.assertIn("not at turn 7", self.refused("note", "live", "reviewer", "--turn", "7", stdin=b"x"))
+        self.assertEqual(self.json("answer", "live", "one", "--json", code=3)["status"], "running")
+        for _ in range(2):
+            self.json("interrupt", "live", "reviewer", "--turn", "1", "--id", "stop-one")
+        self.assertIn("I read: Then this.", self.run_cli("answer", "live", "two", "--wait"))
+        self.assertEqual(self.run_cli("answer", "live", "one", code=4), "")
+        self.assertIn("interrupted", json.loads(self.error))
+        story = self.json("answer", "live", "one", "--json", code=4)
+        self.assertEqual((story["status"], story["answer"], [row["ended"] for row in story["attempts"]]),
+                         ("interrupted", None, ["cancel"]))
+        row = self.json("notes", "live", "--id", "stop-one")
+        self.assertEqual((row["state"], row["verified"], row["turn"]), ("interrupted", True, 1))
+        # A note and an interrupt together change the course of the turn that runs.
+        self.json("ask", "live", "reviewer", "--id", "three", "--no-wait", stdin=b"Wait again.")
+        begun(3)
+        for _ in range(2):
+            self.json("note", "live", "reviewer", "--turn", "3", "--id", "enough", stdin=b"Enough.")
+            self.json("interrupt", "live", "reviewer", "--turn", "3", "--id", "stop-three")
+        self.assertIn("I read: ", self.run_cli("answer", "live", "three", "--wait"))
+        self.assertEqual(self.json("notes", "live", "--id", "enough")["state"], "closed")
+        events = [json.loads(line)["event"] for line in self.run_cli("log", "live", "--id", "three").splitlines()]
+        self.assertEqual(events, ["ask", "start", "note", "interrupt", "continue", "start", "settle"])
+        self.assertEqual({json.loads(line)["turn"] for line in self.run_cli(
+            "log", "live", "--role", "reviewer", "--turn", "3").splitlines()}, {3})
+        self.assertTrue(self.json("verify", "live")["verified"])
 
     def test_a_decision_can_be_tied_to_what_you_saw(self):
         seen = self.create("flow")["receipt"]

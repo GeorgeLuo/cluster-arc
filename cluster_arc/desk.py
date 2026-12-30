@@ -76,7 +76,8 @@ class Desk(Asks):
                 if seat["status"] == "open"}
 
     def on_note(self, s, d, at):
-        require(False, "Members of a desk answer questions. Use ask")
+        require(d["role"] in s["active"], "This member has no unfinished question. Use ask")
+        return super().on_note(s, d, at)
 
     def on_enroll(self, s, d, at):
         """Add a member, let a retired one return, or change the profiles of a present one."""

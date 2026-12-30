@@ -5,6 +5,10 @@ carries it out through named workers.
                           ^                           |
                           +---------dispatch----------+
 
+The lead continues when every worker has returned. It can also ask to continue as
+soon as one has. Then it gives idle workers their next task or waits on, and the
+round only ends once everybody is back.
+
 The arbiter seat belongs to an agent, or to the operator when the plan leaves
 it empty. The rules check order, identity and evidence. They cannot tell
 whether a report is true, which is the arbiter's job.
@@ -59,7 +63,7 @@ class Team(Asks):
             pin(d[key])
         s = self.begin(d, phase="draft", round=0, goal=d["goal"], inputs=d["inputs"],
                        snapshot=d["snapshot"], origin=None, reports={}, unread=[], missing=[],
-                       fault=None, dispatches=[], stops=[])
+                       until="all", fault=None, dispatches=[], stops=[])
         if d.get("origin") is None:
             return s
         origin = fields(d["origin"], ("name", "approval", "members"))
@@ -85,6 +89,10 @@ class Team(Asks):
         return super().issue(s, role, *args, **about)
 
     def due(self, s):
+        if s["phase"] == "work" and s["active"]:
+            # A stop ends the round for everyone, so then the lead waits for all in any case.
+            early = s["until"] == "any" and s["unread"] and not s["fault"]
+            return "lead" if early and "lead" not in s["active"] else None
         if s["active"] or s["phase"] == "approved":
             return None
         if s["phase"] == "work":
@@ -96,6 +104,8 @@ class Team(Asks):
             return self.verdicts(s)
         if turn["role"] != "lead":
             return ("return", "stop")
+        if turn.get("busy"):
+            return ("assign", "wait")
         if s["fault"]:
             return ("stop",)
         return ("assign", "candidate", "stop") if s["reports"] else ("assign", "stop")
@@ -117,13 +127,17 @@ class Team(Asks):
     def on_issue(self, s, d, at):
         fields(d, ("role", "request", "notes", "snapshot"))
         require(d["role"] == self.due(s) and not self.closed(s), "No turn is due for this role")
+        about = {}
         if d["role"] == "lead":
+            # Who was at work decides what the lead can do now, even if they return meanwhile.
+            about["busy"] = sorted(s["active"])
             s = s | dict(unread=[])
         elif s["phase"] == "draft":
             s = s | dict(snapshot=pin(d["snapshot"]))
         else:
             require(d["snapshot"] == s["snapshot"], "The work changed before the review")
-        return self.issue(s, d["role"], "decision", d["request"], notes=d["notes"], round=s["round"])
+        return self.issue(s, d["role"], "decision", d["request"], notes=d["notes"], round=s["round"],
+                          **about)
 
     def members(self, s):
         if s["phase"] != "approved":
@@ -131,20 +145,29 @@ class Team(Asks):
         return {role: {"default": self.current(s, role)} for role in s["sessions"]}
 
     def advanced(self, s, turn, d):
-        fields(d, ("choice", "snapshot"), ("tasks",))
+        fields(d, ("choice", "snapshot"), ("tasks", "until", "told"))
         choice, role = d["choice"], turn["role"]
         require(choice in self.choices(s, turn), "This role cannot decide that now")
         require((choice == "assign") == ("tasks" in d), "Only an assignment has tasks")
+        require(choice in ("assign", "wait") or not d.keys() & {"until", "told"},
+                "Only a lead that goes on can say when, or write to workers")
+        require(d.get("until", "any") == "any", "The lead continues after all workers, or after any")
         if d["snapshot"] is not None:
             pin(d["snapshot"])
         if role == "arbiter":
             return self._judge(s, choice, turn["report"], d["snapshot"], turn["file"], "arbiter")
         if role != "lead":
             return self._report(s, turn, choice, d["snapshot"])
-        require(d["snapshot"], "The lead's result needs a snapshot of the work")
-        s = s | dict(snapshot=d["snapshot"])
+        require(bool(s["active"]) == (d["snapshot"] is None), "Snapshot the work once it is quiet")
+        s = s | dict(snapshot=d["snapshot"] or s["snapshot"], until=d.get("until", "all"))
+        for worker, body in (d.get("told") or {}).items():
+            # Whoever returned meanwhile cannot hear it. The note then ends with that turn.
+            require(worker in turn["busy"], "The lead can only write to a worker at work")
+            s = self.write_note(s, None, worker, body, turn["settled"], only=True, by="lead")
+        if choice == "wait":
+            return s
         if choice == "assign":
-            return self._assign(s, d["tasks"])
+            return self._assign(s, d["tasks"], turn["busy"])
         stop = dict(choice=choice, round=s["round"], report=turn["report"], file=turn["file"],
                     reports=s["reports"], fault=s["fault"], snapshot=d["snapshot"])
         return s | dict(phase="review", stops=[*s["stops"], stop])
@@ -162,7 +185,7 @@ class Team(Asks):
                 "This dispatch was already issued")
         entry = dict(by=by, report=report, file=file, round=s["round"] + 1)
         return s | dict(phase="work", round=s["round"] + 1, reports={}, unread=[], missing=[],
-                        fault=None, dispatches=[*s["dispatches"], entry])
+                        until="all", fault=None, dispatches=[*s["dispatches"], entry])
 
     def on_decide(self, s, d, at):
         """The operator decides for a team without an arbiter agent."""
@@ -172,13 +195,18 @@ class Team(Asks):
         file = filename(s, "operator", name(d["choice"]))
         return self._judge(s, d["choice"], pin(d["report"]), pin(d["snapshot"]), file, "operator")
 
-    def _assign(self, s, tasks):
+    def _assign(self, s, tasks, busy):
         require(type(tasks) is dict and 1 <= len(tasks) <= 64, "Assign between 1 and 64 tasks")
         for worker, task in tasks.items():
             require(name(worker) not in RESERVED, "That name is reserved")
+            require(worker not in busy, "The lead has not seen this worker's last report")
             fields(task, ("request", "notes"))
-            s = self.issue(s, worker, "work", task["request"], notes=task["notes"],
-                           round=s["round"])
+            if not s["fault"]:
+                s = self.issue(s, worker, "work", task["request"], notes=task["notes"],
+                               round=s["round"])
+        if s["fault"]:
+            # A worker stopped the round while the lead decided. These tasks never start.
+            return s | dict(missing=[*s["missing"], *(role for role in tasks if role not in s["missing"])])
         return s | dict(reports=without(s["reports"], *tasks),
                         missing=[role for role in s["missing"] if role not in tasks])
 
@@ -187,11 +215,17 @@ class Team(Asks):
         s = s | dict(reports=s["reports"] | {role: turn["report"]}, unread=[*s["unread"], role])
         if choice == "stop":
             # Nothing else starts in a stopped round. Running workers still settle.
-            idle = [r for r, t in s["active"].items() if t["status"] in ("issued", "limited")]
+            idle = self.idle(s)
             s = s | dict(fault=s["fault"] or turn["report"], active=without(s["active"], *idle),
                          missing=s["missing"] + idle)
         require(bool(s["active"]) == (snapshot is None), "Snapshot the work once it is quiet")
         return s | dict(snapshot=snapshot or s["snapshot"])
+
+    @staticmethod
+    def idle(s):
+        """Workers with a task that a stop keeps from starting. The lead is not one of them."""
+        return [role for role, turn in s["active"].items()
+                if role != "lead" and turn["status"] in ("issued", "limited")]
 
     def withdraw(self, s, role):
         """A paused operator may take back a worker's result before the lead sees it."""

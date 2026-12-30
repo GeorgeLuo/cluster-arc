@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from cluster_arc import Job, views
@@ -17,13 +18,30 @@ PAGES = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 # A CLI of the kind that docs/adapters.md describes, with a limit and a crash on request.
 AGENT = """
 import json, os, pathlib, sys, time
-prompt, args = sys.stdin.read(), sys.argv[1:]
 say = lambda **event: print(json.dumps(event), flush=True)
+if sys.argv[1:] == ["serve"]:
+    start = json.loads(sys.stdin.readline())
+    prompt, turn = start["prompt"], {"turn": "t1", "model": start["model"]}
+    say(id=start["id"], result={"session": start["session"] or "native-1", "turn": "t1"})
+    say(event="message", text="This is my final answer: I am still reading.", final=True)
+    asked = json.loads(sys.stdin.readline()) if "at once" in prompt and "[n1]" not in prompt else {}
+    if asked and "silent" not in prompt:
+        reply = {"error": "That turn has ended"} if "refuse" in prompt else {"result": {}}
+        say(id=asked["id"], **reply)
+    status = "failed" if "fail" in prompt else "completed"
+    if asked.get("method") == "interrupt" and "stubborn" not in prompt and status == "completed":
+        status = "interrupted"
+    code = "ARC OK " + prompt.split("ARC OK ")[1][:12] + "\\n" if "ARC OK " in prompt else ""
+    say(event="end", status=status, text=f"{code}Heard: {asked.get('text')}", **turn)
+    sys.exit(0)
+prompt, args = sys.stdin.read(), sys.argv[1:]
 seen = pathlib.Path("seen")
 seen.write_text(str(int(seen.read_text() if seen.exists() else 0) + 1))
 session = args[args.index("--resume") + 1] if "--resume" in args else "native-1"
-say(type="session", id=session)
+say(type="session", id=session, model=args[args.index("--model") + 1])
 say(type="message", text="Looking at it")
+if "sleep" in prompt and seen.read_text() == "1":
+    time.sleep(60)
 if "limit" in prompt and seen.read_text() == "1":
     say(type="limit", at=int(time.time()), reset=int(time.time()) + 1)
     sys.exit(1)
@@ -116,6 +134,66 @@ class Documentation(unittest.TestCase):
                 if word == "limit":
                     self.assertEqual((job.root / "work/seen").read_text(), "3")
                     self.assertEqual(s["turns"], {"author": 2})
+
+    def test_the_example_adapter_goes_on_with_a_note_when_it_is_interrupted(self):
+        folder = self.folder(ROOT / "docs/adapters.md")
+        sample = plan(FLOW, steps={"one": {"role": "author", "task": "Say sleep.", "next": {"ok": "done"}}},
+                      start="one", roles={"author": {"profile": {"model": "small"}}})
+        os.environ.update(PATH=self.environment["PATH"])
+        job = Job.create(folder / "stop", sample, adapter=str(folder / "adapter.py"))
+        written = []
+
+        def wait(seconds):
+            if not written and (job.root / "messages/author.jsonl").exists():
+                other = Job(job.root)
+                written.append(other.note("author", b"No need to wait."))
+                other.interrupt("author")
+            time.sleep(0.02)
+
+        job.wait = wait
+        self.assertEqual(job.run()["phase"], "done")
+        self.assertEqual((job.root / "work/seen").read_text(), "2")
+        self.assertEqual(views.notes(job)[0]["state"], "read")
+
+    def live(self, task, act):
+        """Run one step with the live adapter of the page. Do something as soon as its agent talks."""
+        folder = self.base / "adapters"
+        if not folder.exists():
+            self.folder(ROOT / "docs/adapters.md")
+        sample = plan(FLOW, steps={"one": {"role": "author", "task": task, "next": {"ok": "done", "no": "one"}}},
+                      start="one", roles={"author": {"profile": {"model": "small"}}}, max_turns=4)
+        os.environ.update(PATH=self.environment["PATH"])
+        job, acted = Job.create(folder / task.replace(" ", "-"), sample, adapter=str(folder / "live.py")), []
+
+        def wait(seconds):
+            if not acted and (job.root / "messages/author.jsonl").exists():
+                acted.append(act(Job(job.root)))
+            time.sleep(0.02)
+
+        job.wait = wait
+        return job, job.run()
+
+    def test_the_live_adapter_passes_a_note_on(self):
+        for task, answer, attempts in (
+                ("at once", b"Heard: Use blue.", 1),            # confirmed, so nothing is sent twice
+                ("at once but silent", b"Heard: None", 2),      # no reply, so it is read again
+                ("at once but refuse", b"Heard: None", 2)):     # the client said no
+            with self.subTest(task=task):
+                job, s = self.live(task, lambda other: other.note("author", b"Use blue."))
+                self.assertEqual((s["phase"], s["latest"]["author"]["attempt"]), ("done", attempts))
+                self.assertEqual(job.objects.read(s["latest"]["author"]["report"]), answer)
+                self.assertEqual(views.notes(job)[0]["state"], "read")
+                self.assertIn("still reading", (job.root / "messages/author.jsonl").read_text(), "only progress")
+
+    def test_the_live_adapter_tells_an_interruption_from_an_answer(self):
+        for task, state, verified, status in (("at once", "held", True, "held"),
+                                              ("at once but stubborn", "completed first", False, None),
+                                              ("at once but fail and silent", "held", False, "held")):
+            with self.subTest(task=task):
+                job, s = self.live(task, lambda other: other.interrupt("author", key="stop", turn=1))
+                row, = views.notes(job, key="stop")
+                self.assertEqual((row["state"], row["verified"]), (state, verified))
+                self.assertEqual(s["active"].get("author", {}).get("status"), status)
 
     def test_the_overview_mentions_every_command(self):
         text = "\n".join(page.read_text() for page in PAGES)

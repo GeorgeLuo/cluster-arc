@@ -28,12 +28,16 @@ def plan(sample, **changes):
     return result
 
 
-def done(choice=None, text="Report.", workers=("writer",), **about):
+def done(choice=None, text="Report.", workers=("writer",), any_=False, told=None, **about):
     """Answer with a decision line, the way an agent would."""
     def answer(turn):
         body = text
         if choice == "assign":
             body = "\n".join(f"ARC TASK {name} {turn.code}\nWork on {name}." for name in workers)
+        for name, note in (told or {}).items():
+            body += f"\nARC NOTE {name} {turn.code}\n{note}"
+        if any_:
+            body += f"\nARC UNTIL ANY {turn.code}"
         if choice:
             body = f"ARC {choice.upper()} {turn.code}\n{body}"
         return Done(turn.session or f"{turn.role}-{turn.id[:8]}", turn.profile, body, **about)

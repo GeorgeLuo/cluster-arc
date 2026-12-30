@@ -78,6 +78,18 @@ class Files(unittest.TestCase):
         (self.root / "open").chmod(0o755)
         self.assertRaises(Hold, private, self.root / "open", directory=True)
 
+    def test_a_replaced_lock_protects_nobody(self):
+        lock, real = self.root / "lock", records.fcntl.flock
+
+        def replace(stream, how):
+            real(stream, how)
+            lock.unlink()
+            lock.touch(mode=0o600)
+
+        with patch("cluster_arc.records.fcntl.flock", replace):
+            with self.assertRaisesRegex(Hold, "was replaced"), exclusive(lock):
+                self.fail("locked a file that nobody else sees")
+
     def test_locks_report_their_holder_without_queueing(self):
         lock = self.root / "lock"
         self.assertFalse(busy(lock))
@@ -185,10 +197,27 @@ class Trees(unittest.TestCase):
 
     def test_reset_when_a_file_became_a_directory(self):
         key = self.objects.tree(self.work)
-        (self.work / "notes").unlink()
-        (self.work / "notes").mkdir()
-        (self.work / "notes/inner").write_text("x")
-        self.objects.reset(key, self.work, self.root / "kept")
+        for number, inside in enumerate((["inner"], [], ["__pycache__/x"], ["inner", "__pycache__/x"])):
+            with self.subTest(inside=inside):
+                (self.work / "notes").unlink()
+                (self.work / "notes").mkdir()
+                for name in inside:
+                    (self.work / "notes" / name).parent.mkdir(exist_ok=True)
+                    (self.work / "notes" / name).write_text("x")
+                kept = self.root / f"kept{number}"
+                self.objects.reset(key, self.work, kept)
+                self.assertEqual((self.work / "notes").read_text(), "one")
+                self.assertEqual(sum(path.is_file() for path in kept.rglob("*")), len(inside))
+
+    def test_reset_leaves_ignored_and_empty_folders_alone(self):
+        for folder in (".git/refs/tags", ".git/objects/info", "empty"):
+            (self.work / folder).mkdir(parents=True)
+        key = self.objects.tree(self.work, [".git"])
+        (self.work / "notes").write_text("two")
+        (self.work / "src/extra").write_text("x")
+        self.objects.reset(key, self.work, self.root / "kept", [".git"])
+        for folder in (".git/refs/tags", ".git/objects/info", "empty", "src"):
+            self.assertTrue((self.work / folder).is_dir(), folder)
         self.assertEqual((self.work / "notes").read_text(), "one")
 
     def test_damaged_objects_are_noticed(self):

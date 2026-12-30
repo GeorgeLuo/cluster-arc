@@ -97,6 +97,31 @@ class Held(JobTest):
                 self.assertEqual([turn.attempt for turn in attempts], [1, 2])
                 self.assertEqual(attempts[0].session, attempts[1].session)
 
+    def test_a_check_is_a_rehearsal(self):
+        wrong = lambda turn: Done("w", {"model": "other"}, "text")
+        job = self.job(TEAM, {("writer", 1, 1): wrong}, name="wrong")
+        job.run()
+        for check in (True, False):
+            with self.assertRaisesRegex(Hold, "other settings"):
+                job.settle("writer", check=check)
+        self.assertEqual(self.kinds(job)[-1], "hold")
+        with self.assertRaisesRegex(Hold, "Nothing proves"):
+            job.retry("writer")
+        job.retry("writer", confirmed="It ran on the wrong model, which is fixed now")
+        self.assertEqual(job.run()["phase"], "approved")
+
+    def test_a_hold_keeps_the_result_that_it_refused(self):
+        job = self.job(TEAM, {("arbiter", 2): done(text="Approved, I think.", position={"end": 7})}, name="kept")
+        job.run()
+        with self.assertRaisesRegex(Hold, "no decision line"):
+            job.settle("arbiter")
+        for shown in (None, OSError("the log is gone")):
+            self.agents.evidence["arbiter"] = shown
+            found = job.explain(job.state(), job.state()["active"]["arbiter"])
+            self.assertEqual((found.text, found.position), ("Approved, I think.", {"end": 7}))
+        self.agents.evidence["arbiter"] = done("approve", "A better reading of the same log.")
+        self.assertEqual(job.settle("arbiter")["phase"], "approved")
+
     def test_drop_goes_on_without_the_answer(self):
         self.evidence(Running())
         self.assertRaises(Hold, self.held.drop, "writer", "Not needed")

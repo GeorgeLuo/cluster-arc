@@ -2,8 +2,8 @@
 import unittest
 
 from cluster_arc import Hold
-from cluster_arc.packets import Unreadable, answer_format, read_decision, read_tasks
-from cluster_arc.team import CONTROLLERS
+from cluster_arc.packets import Unreadable, answer_format, check_plan, read_decision, read_plan
+from cluster_arc.team import RESERVED
 from support import FLOW, TEAM, JobTest, done, plan
 
 CODE, OLD = "0123456789ab", "ba9876543210"
@@ -43,13 +43,25 @@ class Reading(unittest.TestCase):
         self.assertEqual(read_decision(f"ARC STOP {CODE}\nIt fails.", CODE, ("return", "stop"), "return"),
                          ("stop", "It fails."))
 
-    def test_tasks(self):
-        body = f"Plan.\nARC TASK ann {CODE}\nFirst.\n\n  indented\n`ARC TASK bob {CODE}`\nSecond.\n"
-        self.assertEqual(read_tasks(body, CODE), {"ann": "First.\n\n  indented", "bob": "Second."})
-        for bad in ("No task.", f"ARC TASK ann {OLD}\nx", f"ARC TASK ann {CODE}\n", f"ARC TASK Ann {CODE}\nx",
-                    f"ARC TASK ann {CODE}\nx\nARC TASK ann {CODE}\ny", f"ARC TASK lead {CODE}\nx"):
-            with self.subTest(bad=bad):
-                self.assertRaises(Unreadable, read_tasks, bad, CODE, CONTROLLERS)
+    def test_a_plan_of_the_lead(self):
+        body = (f"Plan.\nARC TASK ann {CODE}\nFirst.\n\n  indented\n`ARC UNTIL ANY {CODE}`\n"
+                f"ARC NOTE cid {CODE}\nAnn found it.\n`ARC TASK bob {CODE}`\nSecond.\n")
+        self.assertEqual(read_plan(body, CODE), (
+            {"ann": "First.\n\n  indented", "bob": "Second."}, {"cid": "Ann found it."}, "any"))
+        quoted = f"ARC TASK ann {OLD}\nx\nARC UNTIL ANY {OLD}\nARC NOTE bob {OLD}\ny\nARC TASK Ann {CODE}"
+        self.assertEqual(read_plan(quoted, CODE), ({}, {}, "all"), "only the code of this turn counts")
+        self.assertRaises(Unreadable, read_plan, f"ARC TASK ann {CODE}\nx\nARC TASK ann {CODE}\ny", CODE)
+
+    def test_plans_that_cannot_be_carried_out(self):
+        check_plan("assign", {"ann": "x"}, {"bob": "y"}, RESERVED, ["bob"])
+        check_plan("wait", {}, {}, RESERVED, ["bob"])
+        for reason, choice, tasks, notes in (
+                ("names no worker", "assign", {}, {}), ("no text for ann", "assign", {"ann": " "}, {}),
+                ("no text for bob", "wait", {}, {"bob": None}), ("not a name", "assign", {"lead": "x"}, {}),
+                ("same time", "wait", {"ann": "x"}, {}), ("bob has a task already", "assign", {"bob": "x"}, {}),
+                ("ann is not at work", "wait", {}, {"ann": "x"})):
+            with self.subTest(reason=reason), self.assertRaisesRegex(Unreadable, reason):
+                check_plan(choice, tasks, notes, RESERVED, ["bob"])
 
     def test_the_instructions_describe_readable_answers(self):
         text = answer_format("team", ("assign", "candidate", "stop"), CODE)

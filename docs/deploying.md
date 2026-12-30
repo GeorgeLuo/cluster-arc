@@ -1,0 +1,106 @@
+# Update a deployment
+
+Every job is pinned to the exact code that drives it, which is this package together
+with its adapter. The journal holds that pin. No other code drives the job until you
+move it over with `upgrade`, so an update never takes a running job by surprise.
+
+## Keep every version
+
+Install each version in a directory of its own and leave the old one in place. Here
+`old/bin` and `new/bin` are the `bin` directories of two virtual environments.
+
+`cluster-arc status JOB` shows the `release` that the job is pinned to. A driver with other
+code refuses to start.
+
+## Move a job to new code
+
+```console
+$ old/bin/cluster-arc drain poem
+$ old/bin/cluster-arc verify poem
+{"verified": true, …, "receipt": "51c0…", "checkpoint": "e7a4…"}
+$ new/bin/cluster-arc upgrade poem --check
+{"release": "90bd…", "installed": "c3f1…", …, "receipt": "51c0…", "checkpoint": "e7a4…",
+ "review": "7d20…", "changes": ["adapter.py", "cluster_arc/driver.py"], …}
+$ new/bin/cluster-arc upgrade poem --review 7d20…
+$ new/bin/cluster-arc resume poem
+```
+
+1. `drain` starts nothing new and waits for the running turns.
+2. `verify` checks the journal and all evidence with the old code. The `checkpoint` stands
+   for where the job is and what comes next, including every conversation, open turn,
+   question and note.
+3. `upgrade --check` replays the same journal with the new code and changes nothing. Go on
+   only if it shows the **same checkpoint**, and only the `changes` that you expect. If the
+   new code cannot read the job, the command says so.
+4. `upgrade --review` moves the pin. The `review` stands for everything that the check
+   showed. If a file or the job has changed since, the command refuses.
+5. `resume` goes on in the same conversations. A job that ran in the background gets a new
+   driver.
+
+If you lost the output of `upgrade --review`, repeat it. It takes effect once. The journal
+keeps the review, and `JOB/objects` has what it stands for.
+
+A new adapter is an update as well. Pass its path with `--adapter`.
+
+```sh
+cluster-arc example flow > plan.json
+cluster-arc create note --plan plan.json --adapter demo
+cluster-arc run note --once
+cluster-arc drain note
+cluster-arc upgrade note --adapter files --check
+cluster-arc upgrade note --adapter files
+cluster-arc resume note
+```
+
+## Go back
+
+Going back is the same procedure with the versions exchanged. The work that the new
+version did stays. If it recorded something that the old version does not know, the old
+one refuses to read the job. Then stay with the new version, or repair it.
+
+Never restore an older copy of a job to undo an update. It would not know which turns
+were already paid for.
+
+## Move a running cluster in
+
+Agents that work under another controller keep their conversations and their files when
+they move.
+
+1. Bring the old controller to a point where nobody works, and stop it.
+2. Create a [desk](members.md#bring-a-conversation-along) with one member for each agent, and
+   give the native handle of its conversation as `session`.
+3. `admit` each member. Your adapter confirms that the old writer is gone.
+4. Create the team around the same directory, with the open work as its goal, and give the
+   members their seats.
+
+```console
+$ cluster-arc create harbor --plan members.json --adapter adapter.py
+$ cluster-arc admit harbor lead
+$ cluster-arc admit harbor tester
+$ cluster-arc create harbor-team --plan team.json --goal open-work.md --adapter adapter.py \
+    --work ~/checkout --carry lead=harbor:lead --carry tester=harbor:tester
+```
+
+The desk keeps the original conversations. If the move does not work out, `retire` the
+members and hand them back.
+
+## Keep it running
+
+`cluster-arc start JOB` is safe to repeat at any time, for example for every job after a
+reboot. To run drivers under a service manager, override
+[`start`](adapters.md#your-own-class) in your adapter, or let the service call
+`cluster-arc run JOB`. It ends with one of these codes.
+
+| Exit code | Meaning | Start it again? |
+| --- | --- | --- |
+| 0 | Nothing left to do. The job is finished, paused, or waits for you. | After a change |
+| 2 | A turn is held, or the job cannot be driven. The output says why. | Not before you looked |
+| 3 | Another driver has this job. | No |
+| other | The driver was stopped or crashed. | Yes |
+
+A held turn waits for you, however long that takes, so arrange to hear about it.
+`cluster-arc wait JOB` returns as soon as the job is finished or needs somebody, with exit code
+2 for a held turn. Let a script call it and send you a message.
+
+Keep jobs on a local disk. Do not delete `driver.lock`. The lock is not the file itself, so a
+file that is left over does no harm.

@@ -8,10 +8,10 @@ import sqlite3
 import sys
 import time
 
-from . import messages, views
+from . import __version__, messages, views
 from .duplicate import duplicate
 from .job import KINDS, Job
-from .records import Hold, Pending, decode, read, require
+from .records import Hold, Interrupted, Pending, decode, read, require
 
 GROUPS = """
 create and watch
@@ -28,14 +28,14 @@ create and watch
 steer
   pause JOB               start nothing new      drain JOB    pause and wait for running turns
   resume JOB              open admission again
-  note JOB ROLE           tell a role something with its next turn
+  note JOB ROLE           tell a role something, even while it works
   notes JOB               show notes             clear JOB NOTE REASON
   configure JOB PLAN      change future turns    upgrade JOB  accept changed code
 
 when an attempt is uncertain
   settle JOB ROLE         accept what its evidence shows
   retry JOB ROLE          send the same request again, if nothing came of it
-  drop JOB ROLE REASON    give up on it          interrupt JOB ROLE
+  drop JOB ROLE REASON    give up on it          interrupt JOB ROLE   stop a turn
   restore JOB             put a team's files back to the last snapshot
 
 teams and members
@@ -49,12 +49,13 @@ teams and members
 """
 
 CHANGES = ("pause", "resume", "note", "clear", "configure", "upgrade", "settle", "retry", "drop",
-           "restore", "dispatch", "approve", "enroll", "admit", "retire")
+           "interrupt", "restore", "dispatch", "approve", "enroll", "admit", "retire")
 
 
 def parser():
     top = argparse.ArgumentParser(prog="cluster-arc", description=__doc__, epilog=GROUPS,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
+    top.add_argument("--version", action="version", version=f"cluster-arc {__version__}")
     commands = top.add_subparsers(dest="verb", required=True, metavar="COMMAND")
 
     def verb(name, about, *names, job=True):
@@ -85,7 +86,11 @@ def parser():
     verb("jobs", "Show every job in a directory.", job=False).add_argument(
         "folder", nargs="?", type=Path, default=Path("."))
     verb("wait", "Block until the job is finished or needs you.")
-    verb("log", "List events without private text.").add_argument("-n", "--last", type=int)
+    log = verb("log", "List events without private text, for one role, turn or question if you like.")
+    log.add_argument("-n", "--last", type=int)
+    log.add_argument("--role")
+    log.add_argument("--turn", type=int)
+    log.add_argument("--id", help="only this question")
     messages.options(verb("messages", "Show what the agents said. Also reads a directory of "
                           "projected .jsonl files."))
     verb("usage", "Show tokens per role.").add_argument(
@@ -94,13 +99,20 @@ def parser():
     verb("pause", "Let running turns finish and start nothing new.")
     verb("drain", "Pause and wait until the running turns have finished.")
     verb("resume", "Open admission again. A background job goes on by itself.")
-    verb("note", "Steer a role. Reads the note from standard input.", "role")
-    verb("notes", "Show notes and how far they have got.").add_argument("role", nargs="?")
+    tell = verb("note", "Tell a role something. It reads the note before its current turn counts, or with "
+                "its next one. Reads the note from standard input.", "role")
+    seen = verb("notes", "Show notes and interrupts, how far they have got, and the receipts.")
+    seen.add_argument("role", nargs="?")
+    seen.add_argument("--id", help="only this note or interrupt")
     verb("clear", "Close a note.", "note", "reason")
     verb("configure", "Use a new plan for future turns of a paused job.").add_argument(
         "plan", type=Path)
-    verb("upgrade", "Accept the installed code for a paused job.").add_argument(
-        "--adapter", help="also switch to this adapter")
+    accept = verb("upgrade", "Accept the installed code for a paused job.")
+    accept.add_argument("--adapter", help="also switch to this adapter")
+    accept.add_argument("--check", action="store_true",
+                        help="only show whether this code can take the job over, and what changes")
+    accept.add_argument("--review", metavar="DIGEST",
+                        help="accept exactly what upgrade --check showed with this review")
     for name, about in (
             ("settle", "Accept what the evidence of an uncertain attempt shows."),
             ("retry", "Send the original request again, if nothing came of the attempt.")):
@@ -110,8 +122,13 @@ def parser():
             found.add_argument("--confirmed", metavar="REASON",
                                help="your own word that the attempt ended and left nothing behind")
     verb("drop", "Give up on an attempt and go on from the current state.", "role", "reason")
-    verb("interrupt", "Stop a running attempt. It is then held.", "role").add_argument(
-        "--force", action="store_true", help="kill it if it does not react")
+    stop = verb("interrupt", "Stop a running attempt. It goes on with the notes that wait for the role. "
+                "Without any, a question ends and other work is held.", "role")
+    stop.add_argument("--force", action="store_true", help="kill it if it does not react")
+    for control in (tell, stop):
+        control.add_argument("--turn", type=int, metavar="N",
+                             help="only if the role is at this turn. status shows the number")
+        control.add_argument("--id", help="your own ID. Repeating the command has no second effect")
     verb("restore", "Put a team's files back to the last snapshot. Changed files are kept.")
     verb("dispatch", "Write the next dispatch for a team that has no arbiter agent.")
     verb("approve", "Approve the candidate of a team that has no arbiter agent.")
@@ -126,8 +143,10 @@ def parser():
     question.add_argument("--id", help="your own request ID. Repeating it never asks twice")
     question.add_argument("--profile", default="default", help="named profile of a desk member")
     question.add_argument("--no-wait", action="store_true", help="return once it is recorded")
-    verb("answer", "Print the answer to a question.", "id").add_argument(
-        "--wait", action="store_true", help="wait for it. This never asks again")
+    reply = verb("answer", "Print the answer to a question.", "id")
+    reply.add_argument("--wait", action="store_true", help="wait for it. This never asks again")
+    reply.add_argument("--json", action="store_true",
+                       help="print how far the question is, every attempt and the receipts")
     verb("enroll", "Add a member to a desk, or give one that is there other profiles.", "role"
          ).add_argument("member", type=Path, help="one member as a JSON file")
     verb("admit", "Take over a member's conversation from its old writer.", "role")
@@ -202,28 +221,36 @@ def execute(args):
             return show(dict(id=key, role=args.role, status="recorded"))
         return print(job.answer(key, wait=True), flush=True)
     if verb == "answer":
-        return print(job.answer(args.id, wait=args.wait), flush=True)
+        try:
+            text = job.answer(args.id, wait=args.wait)
+        finally:
+            if args.json:
+                show(views.question(job, args.id))
+        return None if args.json else print(text, flush=True)
     if verb in ("log", "notes"):
-        rows = views.log(job, args.last) if verb == "log" else views.notes(job, args.role)
+        rows = views.log(job, args.last, role=args.role, turn=args.turn, question=args.id) if (
+            verb == "log") else views.notes(job, args.role, args.id)
         for row in rows:
             show(row)
         return None
     if verb in ("verify", "usage"):
         return show(views.verify(job) if verb == "verify" else views.usage(job, args.meters))
+    if verb == "upgrade" and args.check:
+        return show(job.upgrade(args.adapter, check=True))
     if verb in ("settle", "retry") and args.check:
         return show(getattr(job, verb)(args.role, check=True, **(
             {"confirmed": args.confirmed} if verb == "retry" else {})))
     change = {
         "start": job.start, "status": lambda: None, "pause": job.pause, "drain": job.drain,
         "resume": job.resume, "restore": job.restore,
-        "note": lambda: job.note(args.role, stdin()),
+        "note": lambda: job.note(args.role, stdin(), key=args.id, turn=args.turn),
         "clear": lambda: job.clear(args.note, args.reason),
         "configure": lambda: job.configure(decode(file(args.plan))),
-        "upgrade": lambda: job.upgrade(args.adapter),
+        "upgrade": lambda: job.upgrade(args.adapter, review=args.review),
         "settle": lambda: job.settle(args.role),
         "retry": lambda: job.retry(args.role, confirmed=args.confirmed),
         "drop": lambda: job.drop(args.role, args.reason),
-        "interrupt": lambda: job.interrupt(args.role, force=args.force),
+        "interrupt": lambda: job.interrupt(args.role, force=args.force, key=args.id, turn=args.turn),
         "dispatch": lambda: job.decide("dispatch", stdin()),
         "approve": lambda: job.decide("approve", stdin()),
         "enroll": lambda: job.enroll(args.role, decode(file(args.member))),
@@ -243,6 +270,9 @@ def main(argv=None):
     except Pending as exc:
         show(dict(waiting=str(exc)), sys.stderr)
         return 3
+    except Interrupted as exc:
+        show(dict(interrupted=str(exc)), sys.stderr)
+        return 4
     except Hold as exc:
         show(dict(hold=str(exc)), sys.stderr)
         return 2

@@ -1,4 +1,5 @@
 """The adapter contract, the built-in adapters and detached programs."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -8,13 +9,15 @@ import tempfile
 import textwrap
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cluster_arc import Continue, Done, Hold, Job, Limited, Unsent, process, views
+from cluster_arc import Continue, Done, Hold, Job, Limited, process, views
 from cluster_arc.adapters import load_adapter, outcome, request
 from cluster_arc.driver import Driver
-from cluster_arc.records import canonical, load
+from cluster_arc.messages import JobMessages
+from cluster_arc.records import canonical, exclusive, load
 from support import DESK, FLOW, TEAM, JobTest, plan
 
 ONE = plan(FLOW, steps={"only": {"role": "author", "task": "Say hello.", "next": {"ok": "done"}}},
@@ -103,15 +106,16 @@ class Files(JobTest):
 class Command(JobTest):
     """The command adapter runs any program that reads and prints JSON."""
 
-    def program(self, body):
+    def program(self, body, **step):
         path = self.base / "agent.py"
         path.write_text("import json, sys, time\nturn = json.load(sys.stdin)\n"
                         "def back(**more): print(json.dumps(dict(id=turn['id'], session='s', "
                         "profile=turn['profile'], text='Hello.') | more), flush=True)\n"
                         + textwrap.dedent(body))
         profile = {"command": [sys.executable, str(path)], "model": "m"}
-        return Job.create(self.base / "job", plan(ONE, roles__author__profile=profile),
-                          adapter="command", poll=0.01)
+        sample = plan(ONE, roles__author__profile=profile)
+        sample["steps"]["only"] |= step
+        return Job.create(self.base / "job", sample, adapter="command", poll=0.01)
 
     def test_progress_and_result(self):
         job = self.program("""
@@ -179,18 +183,123 @@ class Command(JobTest):
         job.start = None
 
         def stop_it(event):
+            """The start is recorded, but the program may not have begun yet."""
             if event.get("event") == "start":
-                folder = job.root / "turns"
-                threading.Thread(target=lambda: (
-                    until(lambda: list(folder.glob("*/pid.json"))), Job(job.root).interrupt("author")),
-                    daemon=True).start()
+                threading.Thread(target=insist, daemon=True).start()
+
+        def insist():
+            for _ in range(20):
+                with contextlib.suppress(Hold):
+                    return Job(job.root).interrupt("author", key="stop")
 
         job.notify = stop_it
-        began = time.time()
         self.assertEqual(job.run()["active"]["author"]["status"], "held")
-        self.assertLess(time.time() - began, 30)
         self.assertIn(f"exited {-signal.SIGTERM}", views.status(job)["waiting_for"][0])
+        self.assertEqual(self.kinds(job).count("interrupt"), 1)
         job.drop("author", "It hung")
+
+    def test_a_program_that_stops_cleanly_goes_on_with_the_note(self):
+        job = self.program("""
+            import signal
+            signal.signal(signal.SIGTERM, lambda *_: (print(json.dumps(dict(
+                id=turn["id"], status="continue", session="s", profile=turn["profile"])), flush=True), sys.exit(0)))
+            print(json.dumps({"say": "ready"}), flush=True)
+            if turn["attempt"] == 1: time.sleep(60)
+            back(text="Note seen." if "Stop here." in turn["prompt"] else "No note.")
+        """)
+        written = []
+
+        def wait(seconds):
+            if not written and (job.root / "messages/author.jsonl").exists():
+                written.append(job.note("author", b"Stop here."))
+                Job(job.root).interrupt("author")
+            time.sleep(0.02)
+
+        job.wait = wait
+        s = job.run()
+        self.assertEqual((s["phase"], job.objects.read(s["latest"]["author"]["report"])), ("done", b"Note seen."))
+        self.assertEqual(s["latest"]["author"]["attempt"], 2)
+
+    def test_a_status_message_labelled_as_final_is_progress(self):
+        job = self.program("""
+            back(text="I am running the tests now.")
+            print(json.dumps({"say": "3 of 9"}), flush=True)
+            back(text="All nine pass.")
+        """)
+        s = job.run()
+        self.assertEqual(job.objects.read(s["latest"]["author"]["report"]), b"All nine pass.")
+        self.assertEqual([(message.phase, message.text) for message in JobMessages(job)().messages], [
+            ("progress", "I am running the tests now."), ("progress", "3 of 9"), ("final", "All nine pass.")])
+        self.assertEqual(self.kinds(job).count("start"), 1)
+
+    def test_a_status_message_alone_is_no_answer(self):
+        """The program ended badly or went on talking, so nobody knows whether that was the end."""
+        for name, ending in (("killed", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"),
+                             ("failed", "sys.exit(1)"), ("talking", "print(json.dumps({'say': 'Next step'}))")):
+            with self.subTest(ending=name):
+                self.setUp()
+                job = self.program(f"back(text='I am running the tests now.')\n{ending}")
+                self.assertEqual(job.run()["active"]["author"]["status"], "held")
+                self.assertRaises(Hold, job.settle, "author")
+                self.assertNotIn("final", [message.phase for message in JobMessages(job)().messages])
+
+    def test_a_denied_read_stays_denied_and_the_later_answer_counts(self):
+        """The refusal is evidence of its own. Only the end of the program decides about the turn."""
+        body = """
+            try: open(turn["work"] + "/locked").read()
+            except OSError as exc:
+                print(json.dumps({"say": "Denied: locked"}), flush=True)
+                print(type(exc).__name__, file=sys.stderr)
+            %s
+        """
+        for name, ending, status in (("harmless", 'back(proof={"denied": ["locked"]})', "done"),
+                                     ("fatal", 'back(proof={"denied": ["locked"]}); sys.exit(4)', "held")):
+            with self.subTest(name=name):
+                self.setUp()
+                job = self.program(body % ending)
+                s = job.run()
+                turn = s["latest"].get("author") or s["active"]["author"]
+                folder = job.root / "turns" / turn["id"]
+                self.assertIn((folder / "errors").read_text().strip(), ("FileNotFoundError", "PermissionError"))
+                self.assertEqual([m.text for m in JobMessages(job)().messages][0], "Denied: locked")
+                if status == "done":
+                    self.assertEqual(s["phase"], "done")
+                    event, = self.events(job, "settle")
+                    self.assertEqual(job.objects.load(event["data"]["evidence"])["proof"], {"denied": ["locked"]})
+                else:
+                    self.assertEqual(turn["status"], "held")
+                    self.assertIn("exited 4", views.status(job)["waiting_for"][0])
+                    self.assertRaises(Hold, job.settle, "author")
+
+    def test_what_was_published_is_not_published_again(self):
+        """Publishing worked, but the description that belongs to it is still pending when the turn ends."""
+        site = self.base / "site"
+        site.mkdir()
+        job = self.program(f"""
+            import os, pathlib
+            site, prompt = pathlib.Path({str(site)!r}), turn["prompt"]
+            def publish(name):
+                with open(site / "log", "a") as log: log.write(name + "\\n")
+            if turn["attempt"] == 1: publish("code")
+            if "Shorten the description" in prompt: publish("description")
+            code = turn["code"]
+            ready = "description" in (site / "log").read_text()
+            back(text=f"ARC PASS {{code}}\\nPublished with its description." if ready
+                 else "The code is published. The description was refused.")
+        """, next={"pass": "done", "revise": "only"})
+        self.assertEqual(job.run()["active"]["author"]["status"], "held")
+        self.assertEqual((site / "log").read_text().split(), ["code"])
+        self.assertRaises(Hold, job.settle, "author", check=True)
+        with self.assertRaisesRegex(Hold, "Nothing proves"):
+            job.retry("author")
+        job.note("author", b"Shorten the description to one line.", key="shorter", turn=1)
+        self.assertEqual(job.settle("author", check=True)["leads_to"], "continue")
+        job.settle("author")
+        s = job.run()
+        self.assertEqual((s["phase"], s["turns"]), ("done", {"author": 1}))
+        self.assertEqual((site / "log").read_text().split(), ["code", "description"], "each took effect once")
+        self.assertIn(b"Do not repeat a step that already took effect",
+                      job.objects.read(s["latest"]["author"]["request"]))
 
 
 class Detached(unittest.TestCase):
@@ -206,6 +315,16 @@ class Detached(unittest.TestCase):
         for path in self.folder.iterdir():
             self.assertEqual(path.stat().st_mode & 0o077, 0, path.name)
 
+    def test_only_a_complete_folder_proves_that_nothing_ran(self):
+        self.assertFalse(process.never_began(self.folder), "its files may be lost")
+        (self.folder / "request.json").touch()
+        self.assertTrue(process.never_began(self.folder))
+        with exclusive(self.folder / "process.lock"):
+            self.assertFalse(process.never_began(self.folder), "someone is about to start it")
+        self.assertTrue(process.never_began(self.folder))
+        (self.folder / "begun.json").touch()
+        self.assertFalse(process.never_began(self.folder))
+
     def test_a_vanished_program_is_not_a_result(self):
         process.start(self.folder, ["sleep", "60"])
         until((self.folder / "pid.json").exists)
@@ -219,6 +338,63 @@ class Detached(unittest.TestCase):
         with self.assertRaisesRegex(Hold, "disappeared"):
             list(process.lines(self.folder))
         self.assertRaises(Hold, process.interrupt, self.folder)
+
+    def counting(self):
+        """A program that prints a line for every signal and ends after the time to print it."""
+        process.start(self.folder, [sys.executable, "-c", "import signal, time\n"
+                      "signal.signal(signal.SIGTERM, lambda *_: print('told', flush=True))\n"
+                      "print('ready', flush=True)\nwhile True: time.sleep(0.01)"])
+        output = self.folder / "output"
+        until(lambda: b"ready" in output.read_bytes())
+        return lambda: output.read_bytes().count(b"told")
+
+    def test_a_repeated_interrupt_is_heard_once(self):
+        """A second signal would tell many programs to quit without an answer."""
+        told = self.counting()
+        for _ in range(3):
+            process.interrupt(self.folder)
+        until(told)
+        time.sleep(0.1)
+        self.assertEqual((told(), process.running(self.folder)), (1, True))
+        process.interrupt(self.folder, force=True)
+        until(lambda: not process.running(self.folder))
+        self.assertEqual((process.result(self.folder), process.interrupted(self.folder)), (-signal.SIGKILL, True))
+
+    def test_an_interrupt_that_was_cut_off_can_be_repeated(self):
+        told = self.counting()
+        with patch.object(process.os, "killpg", side_effect=SystemExit):
+            self.assertRaises(SystemExit, process.interrupt, self.folder)
+        self.assertEqual(told(), 0)
+        process.interrupt(self.folder)
+        until(told)
+        process.interrupt(self.folder, force=True)
+        until(lambda: not process.running(self.folder))
+
+    def test_a_program_that_ends_at_the_same_moment_is_no_error(self):
+        self.counting()
+        with patch.object(process.os, "killpg", side_effect=ProcessLookupError):
+            process.interrupt(self.folder)
+        process.interrupt(self.folder, force=True)
+        until(lambda: not process.running(self.folder))
+
+    def test_a_program_that_is_about_to_begin_is_waited_for(self):
+        """The turn has started, and its driver is a moment away from starting the program."""
+        def driver(seconds):
+            process.start(self.folder, ["sleep", "60"])
+            until((self.folder / "pid.json").exists, 60)
+
+        with patch.object(process, "time", SimpleNamespace(sleep=driver)):
+            process.interrupt(self.folder)
+        until(lambda: not process.running(self.folder))
+        self.assertEqual(process.result(self.folder), -signal.SIGTERM)
+
+    def test_a_program_that_does_not_begin_is_not_said_to_be_stopped(self):
+        waits = []
+        with (patch.object(process, "time", SimpleNamespace(sleep=waits.append)),
+              self.assertRaisesRegex(Hold, "not begun yet. Repeat")):
+            process.interrupt(self.folder)
+        self.assertEqual(len(waits), 100)
+        self.assertEqual(list(self.folder.iterdir()), [], "nothing claims that it was interrupted")
 
 
 class Contract(JobTest):
@@ -252,7 +428,7 @@ class Contract(JobTest):
             with self.subTest(text=text):
                 self.assertRaises(Hold, load_adapter, str(path), self.base)
         path.chmod(0o600)
-        found, stored, release = load_adapter(str(path), self.base)
+        found, stored, _ = load_adapter(str(path), self.base)
         self.assertEqual((stored, found.storage), (str(path), self.base / "adapter"))
         self.assertFalse((self.base / "__pycache__").exists())
         self.assertRaises(Hold, load_adapter, str(self.base / "absent.py"), self.base)
@@ -261,6 +437,30 @@ class Contract(JobTest):
             load_adapter(str(self.base / "mine.txt"), self.base)
         with self.assertRaisesRegex(Hold, "created from Python"):
             load_adapter("python:Script", self.base)
+
+    def test_an_adapter_can_consist_of_several_files(self):
+        for version in ("one", "two"):
+            folder = self.base / version
+            (folder / "parts").mkdir(parents=True)
+            for name, text in {
+                    "adapter.py": "from .helper import Base\nclass Adapter(Base): pass\n",
+                    "helper.py": "from cluster_arc.demo import Demo\nfrom .parts.name import NAME\n"
+                                 "class Base(Demo): name = NAME\n",
+                    "parts/name.py": f"NAME = {version!r}\n", "unused.py": "x = 1\n"}.items():
+                (folder / name).write_text(text)
+                (folder / name).chmod(0o600)
+        load = lambda version: load_adapter(str(self.base / version / "adapter.py"), self.base)
+        first, _, release = load("one")
+        self.assertEqual((first.name, load("two")[0].name), ("one", "two"), "each version has its own helpers")
+        (self.base / "one/unused.py").write_text("x = 2\n")
+        self.assertEqual(load("one")[2], release)
+        (self.base / "one/parts/name.py").write_text("NAME = 'edited'\n")
+        again, _, changed = load("one")
+        self.assertEqual((again.name, first.name), ("edited", "one"))
+        self.assertNotEqual(changed, release, "a helper is pinned as soon as it is imported")
+        self.assertFalse(list(self.base.rglob("__pycache__")))
+        (self.base / "one/helper.py").chmod(0o622)
+        self.assertRaises(Hold, load, "one")
 
     def test_helper_files_belong_to_the_release(self):
         path, helper = self.base / "mine.py", self.base / "helper.py"

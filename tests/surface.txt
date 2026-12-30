@@ -1,0 +1,160 @@
+command example kind
+command create job --plan --adapter [--goal] [--inputs] [--work] [--carry]
+command run job [--once]
+command start job
+command status job
+command jobs [folder]
+command wait job
+command log job [--last] [--role] [--turn] [--id]
+command messages job [--last] [--follow] [--role] [--json]
+command usage job [--meters]
+command verify job
+command pause job [--expect]
+command drain job
+command resume job [--expect]
+command note job [--expect] role [--turn] [--id]
+command notes job [role] [--id]
+command clear job [--expect] note reason
+command configure job [--expect] plan
+command upgrade job [--expect] [--adapter] [--check] [--review]
+command settle job [--expect] role [--check]
+command retry job [--expect] role [--check] [--confirmed]
+command drop job [--expect] role reason
+command interrupt job [--expect] role [--force] [--turn] [--id]
+command restore job [--expect]
+command dispatch job [--expect]
+command approve job [--expect]
+command duplicate job target --goal [--carry] [--adapter]
+command ask job role [--id] [--profile] [--no-wait]
+command answer job id [--wait] [--json]
+command enroll job [--expect] role member
+command admit job [--expect] role
+command retire job [--expect] role reason
+command receive job file
+prints check: adapter changes checkpoint driver installed paused receipt release review
+prints log: at attempt choice event key notes receipt role seq turn workers
+prints notes: about at by note receipts role state text turn turns
+prints status: active approval driver finished job kind last members open_notes paused phase questions receipt release reports round seq state step stopped waiting_for work
+prints usage: meters roles
+prints verify: attempts checkpoint events objects receipt release verified
+events desk: admit ask cancel clear configure continue drop enroll hold interrupt limit note pause release resume retire retry settle start upgrade
+events flow: ask cancel clear configure continue drop hold interrupt issue limit note pause release resume retry settle start upgrade
+events team: ask cancel clear configure continue decide drop hold interrupt issue limit note pause release restore resume retry settle start upgrade
+cluster_arc.Adapter(root)
+cluster_arc.Adapter.run(turn, say)
+cluster_arc.Adapter.inspect(turn)
+cluster_arc.Adapter.interrupt(turn, force)
+cluster_arc.Adapter.meter(profile)
+cluster_arc.Adapter.fork(role, session, position, target, new_role)
+cluster_arc.Adapter.adopt(role, session)
+cluster_arc.Adapter.start(command, log)
+cluster_arc.Continue: session profile usage position proof heard
+cluster_arc.Done: session profile text usage position choice tasks resolved proof heard until told
+cluster_arc.Hold
+cluster_arc.Inbox(turn)
+cluster_arc.Inbox.new()
+cluster_arc.Interrupted
+cluster_arc.Job(root, *, adapter=, expect=, clock=, wait=, poll=, notify=)
+cluster_arc.Job.create(root, plan, *, adapter, goal=, inputs=, work=, carry=, prepare=, **options)
+cluster_arc.Job.state()
+cluster_arc.Job.pause()
+cluster_arc.Job.drain()
+cluster_arc.Job.resume()
+cluster_arc.Job.note(role, body, *, key=, turn=)
+cluster_arc.Job.clear(note, reason)
+cluster_arc.Job.configure(plan)
+cluster_arc.Job.upgrade(adapter=, *, check=, review=)
+cluster_arc.Job.decide(choice, body)
+cluster_arc.Job.settle(role, *, check=)
+cluster_arc.Job.retry(role, *, confirmed=, check=)
+cluster_arc.Job.drop(role, reason)
+cluster_arc.Job.interrupt(role, *, force=, key=, turn=)
+cluster_arc.Job.restore()
+cluster_arc.Job.ask(role, body, *, key=, profile=)
+cluster_arc.Job.answer(key, *, wait=)
+cluster_arc.Job.enroll(role, member)
+cluster_arc.Job.admit(role)
+cluster_arc.Job.retire(role, reason)
+cluster_arc.Job.receive(raw)
+cluster_arc.Job.run(*, once=)
+cluster_arc.Job.start()
+cluster_arc.Limited: detected started reset session position usage proof heard
+cluster_arc.Pending
+cluster_arc.Refused: reason proof session position
+cluster_arc.Running:
+cluster_arc.Turn: id role kind number attempt profile session position prompt choices code folder work inbox
+cluster_arc.Unsent: proof session
+cluster_arc.duplicate(source, target, goal, *, carry=, adapter=, **options)
+adapters.Command(root)
+adapters.Command.run(turn, say)
+adapters.Command.inspect(turn)
+adapters.Command.interrupt(turn, force)
+bundle.relative_name(name)
+bundle.manifest_lines(data)
+bundle.pack(files)
+bundle.unpack(data, limit=)
+bundle.add_return(files, payload, inventory, *, bundle_digest, inventory_digest)
+journal.Journal(path, rules, *, readonly=)
+journal.Journal.create(path, rules, release, data)
+journal.Journal.first(path)
+journal.Journal.events(after=)
+journal.Journal.walk(after=)
+journal.Journal.replay(after=)
+journal.Journal.record(state, kind, data)
+journal.Journal.check()
+process.environment(**changes)
+process.detach(argv, **options)
+process.start(folder, argv, *, stdin=, cwd=, env=)
+process.never_began(folder)
+process.result(folder)
+process.running(folder)
+process.lines(folder, *, poll=)
+process.interrupt(folder, *, force=)
+process.interrupted(folder)
+records.Hold
+records.Interrupted
+records.Pending
+records.require(condition, message)
+records.canonical(value)
+records.sha(data)
+records.digest(value)
+records.now()
+records.decode(data)
+records.private(path, *, directory=)
+records.read(path, limit=)
+records.load(path)
+records.hashfile(path)
+records.syncdir(folder)
+records.directory(path)
+records.put(path, data, *, mode=, change=, create_only=)
+records.copy(source, target, *, mode=)
+records.holds(stream, path)
+records.exclusive(path, *, wait=)
+records.busy(path)
+records.scan(root, ignore=)
+records.Objects(root)
+records.Objects.save(value)
+records.Objects.read(key)
+records.Objects.load(key)
+records.Objects.tree(root, ignore=)
+records.Objects.write(entry, path, *, writable=)
+records.Objects.restore(key, root, *, writable=)
+records.Objects.reset(key, root, kept, ignore=)
+sqlite_copy.snapshots(paths, scratch)
+streams.decode(raw)
+streams.names(directory, *, directories=)
+streams.reader(path)
+streams.JsonLines(factory, *, limit=, start=)
+streams.JsonLines.read(path)
+usage.counts(values)
+usage.aggregate(rows)
+usage.normalize(report, previous=)
+views.waiting(job, s, driven)
+views.status(job)
+views.overview(folder, opened)
+views.rest(job, sleep)
+views.log(job, last=, *, role=, turn=, question=)
+views.notes(job, role=, key=)
+views.question(job, key)
+views.usage(job, meters=)
+views.verify(job)

@@ -4,13 +4,19 @@
       ^          |--- continued   same conversation, next segment
       |          |--- limited     usage limit, waits for the reset or a backup
       |          |--- held        nobody knows yet, waits for settle, retry or drop
-      +----------+
+      +----------+--- cancelled   stopped on request, with the conversation intact
 
 `start` is recorded before the effect. A turn that is only issued has reached
 nobody. A running turn without a live driver may have reached a model, so it is
 never sent again unless evidence shows that it did not.
+
+These rules give recorded events their meaning, so they must never get stricter
+or decide differently for an event that an earlier version wrote. New behaviour
+comes with a new event or a new optional field. tests/journals keeps examples.
 """
-from .checks import count, fields, name, pin, settings, text
+import re
+
+from .checks import count, fields, label, name, pin, settings, text
 from .records import Hold, digest, require
 from .usage import aggregate, normalize
 
@@ -59,6 +65,34 @@ def plan_limits(plan):
 
 def open_notes(s, role):
     return [key for key, note in s["notes"].items() if note["role"] == role and not note["closed"]]
+
+
+def unread(s, role, session):
+    """Open notes that a conversation has not received. A new one has received none."""
+    return [key for key in open_notes(s, role) if session not in s["notes"][key]["read"]]
+
+
+def standing(s, role, session):
+    """Unread notes for the next turn of a role. A note to one turn is not for another."""
+    return [key for key in unread(s, role, session) if not s["notes"][key]["only"]]
+
+
+def late_notes(s, turn):
+    """Notes that came after the last request of this turn was written.
+
+    A question only takes notes that came while it was open. Other work takes all
+    that were not meant for one particular turn.
+    """
+    return [key for key in unread(s, turn["role"], turn["session"])
+            if turn["logical"] not in s["notes"][key]["carried"]
+            and (s["notes"][key]["turn"] == turn["logical"]
+                 or turn["kind"] != "ask" and not s["notes"][key]["only"])]
+
+
+def bound_notes(s, turn):
+    """Open notes that end with this turn: all that came during a question, or named the turn."""
+    return [key for key in open_notes(s, turn["role"]) if s["notes"][key]["turn"] == turn["logical"]
+            and (turn["kind"] == "ask" or s["notes"][key]["only"])]
 
 
 def filename(s, role, choice):
@@ -136,7 +170,7 @@ class Rules:
         return dict(run=d["run"], plan=plan, adapter=d["adapter"], work=d["work"], paused=False,
                     started=0, active={}, latest={}, turns={}, sessions=sessions, seen=seen,
                     carried={role: kept["source"] for role, kept in carry.items()}, switched=[],
-                    usage={}, notes={}, approval=None) | about
+                    usage={}, notes={}, interrupts={}, reviewed=None, approval=None) | about
 
     # Issuing a turn
 
@@ -148,23 +182,43 @@ class Rules:
             profile = settings_["backup" if role in s["switched"] else "profile"]
         known = None if fresh else s["sessions"].get(role)
         key, number = ticket(s, role), s["turns"].get(role, 0) + 1
-        require(kind == "ask" or list(notes) == open_notes(s, role),
-                "A request must carry every open note")
-        carried = {n: s["notes"][n] | dict(carried=s["notes"][n]["carried"] + [key]) for n in notes}
+        require(kind == "ask" or set(standing(s, role, known and known["id"])) <= set(notes)
+                and list(notes) == [n for n in standing(s, role, None) if n in notes],
+                "A request must carry every note that its conversation has not received")
         turn = about | dict(id=key, logical=key, role=role, kind=kind, number=number, attempt=1,
-                            corrections=0, unsent=0, status="issued", request=pin(request), profile=profile,
+                            corrections=0, unsent=0, status="issued", request=pin(request),
+                            task=request, noted=[], grounds=[], opened=s["seq"] + 1, profile=profile,
                             session=known and known["id"], fresh=known is None)
-        return s | dict(active=s["active"] | {role: turn}, turns=s["turns"] | {role: number},
-                        notes=s["notes"] | carried)
+        return self.carry(s | dict(active=s["active"] | {role: turn},
+                                   turns=s["turns"] | {role: number}), turn, notes)
+
+    @staticmethod
+    def carry(s, turn, keys):
+        """These notes are in a request of this turn, or reached it while it ran."""
+        notes = {key: s["notes"][key] | dict(carried=s["notes"][key]["carried"] + [turn["logical"]])
+                 for key in keys}
+        return s | dict(notes=s["notes"] | notes)
+
+    def take_in(self, s, turn, keys):
+        """Give an unfinished turn some of the notes that came late for it."""
+        require(len(set(keys)) == len(keys) and set(keys) <= set(late_notes(s, turn)),
+                "That note does not wait for this turn")
+        return self.carry(s, turn, keys), turn | dict(noted=[*turn["noted"], *keys])
 
     @staticmethod
     def again(s, turn, request, **changes):
         """Give the same logical turn a new one-use attempt."""
-        turn = without(turn, "started", "settled", "choice", "report", "file", "held", "until",
-                       "ran", "arrived")
+        turn = without(turn, "started", "settled", "ended", "choice", "report", "file", "held", "until",
+                       "ran", "arrived", "interrupted", "shown")
         turn |= dict(id=ticket(s, turn["role"]), attempt=turn["attempt"] + 1, status="issued",
                      request=pin(request)) | changes
         return s | dict(active=s["active"] | {turn["role"]: turn})
+
+    @staticmethod
+    def ground(turn, evidence, empty):
+        """Remember what justifies another attempt, so that it can be looked at again before that."""
+        return dict(grounds=[*turn["grounds"], dict(
+            id=turn["id"], attempt=turn["attempt"], evidence=evidence, empty=empty)])
 
     @staticmethod
     def active(s, d, *allowed):
@@ -198,8 +252,10 @@ class Rules:
                      unmeasured=total["unmeasured"] + (report is None))
         kept = dict(id=session, position=d.get("position"),
                     counter=report if report and report["scope"] == "cumulative" else None)
+        read = {key: note | dict(read=[*note["read"], session]) for key, note in s["notes"].items()
+                if turn["logical"] in note["carried"] and session not in note["read"]}
         return s | dict(sessions=s["sessions"] | {role: kept}, seen=s["seen"] | {session: role},
-                        usage=s["usage"] | {role: total})
+                        usage=s["usage"] | {role: total}, notes=s["notes"] | read)
 
     # Events shared by every job
 
@@ -217,9 +273,10 @@ class Rules:
         turn = self.active(s, d, "running", "held")
         require(d["profile"] == turn["profile"], "The turn ran with other settings than requested")
         pin(d["evidence"])
+        s, turn = self.take_in(s, turn, d.get("heard", ()))
         s = self.bind(s, turn, d)
         choice = d.get("choice")
-        turn = turn | dict(status="settled", settled=at, session=d["session"], choice=choice,
+        turn = turn | dict(status="settled", settled=at, ended=s["seq"] + 1, session=d["session"], choice=choice,
                            report=pin(d["report"]), file=filename(s, turn["role"], choice))
         notes = dict(s["notes"])
         for key, evidence in (d.get("resolved") or {}).items():
@@ -228,53 +285,84 @@ class Rules:
             notes[key] = notes[key] | dict(closed=dict(by=turn["role"], evidence=pin(evidence)))
         s = s | dict(active=without(s["active"], turn["role"]), notes=notes,
                      latest=s["latest"] | {turn["role"]: turn})
-        return self.settled(s, turn, without(d, *shared, "resolved"))
+        return self.settled(s, turn, without(d, *shared, "resolved", "heard"))
 
     def on_continue(self, s, d, at):
-        """Go on in the same conversation, for a next segment or a readable reply."""
+        """Go on in the same conversation, for a next segment, a readable reply or late notes."""
         fields(d, ("role", "id", "session", "profile", "evidence", "position", "usage",
-                   "request", "unreadable"))
+                   "request", "unreadable"), ("notes", "heard", "stopped"))
         turn = self.active(s, d, "running", "held")
+        require(not d.get("stopped") or turn.get("interrupted"), "Nobody interrupted this attempt")
         require(d["profile"] == turn["profile"], "The turn ran with other settings than requested")
         pin(d["evidence"])
         corrections = turn["corrections"] + bool(d["unreadable"])
         require(corrections <= CORRECTIONS, "The reply is still unreadable")
-        return self.again(self.bind(s, turn, d), turn, d["request"], session=d["session"],
-                          corrections=corrections)
+        s, turn = self.take_in(s, turn, d.get("heard", ()))
+        s, turn = self.take_in(self.bind(s, turn, d), turn, d.get("notes", ()))
+        return self.again(s, turn, d["request"], session=d["session"], corrections=corrections)
 
     def on_limit(self, s, d, at):
         """Record a verified usage limit. The turn keeps its place."""
         fields(d, ("role", "id", "detected", "started", "reset", "evidence",
-                   "session", "position", "usage"))
+                   "session", "position", "usage"), ("heard",))
         turn = self.active(s, d, "issued", "running", "held")
         pin(d["evidence"])
         ran = turn["status"] != "issued"
+        require(d["session"] is not None or not d.get("heard"), "Notes need a conversation to reach")
+        s, turn = self.take_in(s, turn, d.get("heard", ()))
         if d["session"] is not None:
             require(ran, "Nothing was sent yet")
             s = self.bind(s, turn, d)
             turn = turn | dict(session=d["session"])
         until = reset_at(d["detected"], s["plan"].get("window", 18000), started=d["started"],
                          reset=d["reset"])
-        return self.update(s, turn, status="limited", until=until, ran=ran,
+        return self.update(s, turn, status="limited", until=until, ran=ran, shown=d["evidence"],
                            arrived=d["session"] is not None)
 
     def on_release(self, s, d, at):
         """Reissue a limited turn after the reset, or at once on the backup profile."""
-        fields(d, ("role", "id", "now", "request", "backup"))
+        fields(d, ("role", "id", "now", "request", "backup"), ("notes",))
         turn, role = self.active(s, d, "limited"), d["role"]
         require(not self.closed(s, turn), "Admission is closed")
         request = pin(d["request"])
+        if d.get("notes"):
+            require(request != turn["request"], "A repeated request cannot have new notes")
+            s, turn = self.take_in(s, turn, d["notes"])
         if d["backup"]:
             backup = self.role(s, role).get("backup")
             require(backup and role not in s["switched"] and turn["kind"] != "ask",
                     "No unused backup for this turn")
             s = s | dict(switched=s["switched"] + [role], sessions=without(s["sessions"], role))
-            return self.again(s, turn, request, profile=backup, session=None, fresh=True)
+            return self.again(s, turn, request, profile=backup, session=None, fresh=True, grounds=[])
         require(count(d["now"]) >= turn["until"], "The usage limit has not reset")
         require(turn["arrived"] or request == turn["request"], "An unsent request cannot change")
         if not turn["ran"]:
             return self.update(s, turn, status="issued")
-        return self.again(s, turn, request)
+        return self.again(s, turn, request, **self.ground(turn, turn["shown"], False))
+
+    def on_interrupt(self, s, d, at):
+        """The operator is about to stop this attempt. A key makes the command repeatable."""
+        fields(d, ("role", "id"), ("key",))
+        turn = self.active(s, d, "running")
+        if d.get("key") is not None:
+            require(label(d["key"]) not in s["interrupts"], "That ID belongs to another interrupt")
+            about = dict(id=turn["id"], role=turn["role"], number=turn["number"])
+            s = s | dict(interrupts=s["interrupts"] | {d["key"]: about})
+        return self.update(s, turn, interrupted=at)
+
+    def on_cancel(self, s, d, at):
+        """End a turn that was stopped on request. Its conversation is intact and known."""
+        fields(d, ("role", "id", "session", "profile", "evidence", "position", "usage"), ("heard",))
+        turn = self.active(s, d, "running", "held")
+        require(turn.get("interrupted"), "Nobody interrupted this attempt")
+        require(d["profile"] == turn["profile"], "The turn ran with other settings than requested")
+        pin(d["evidence"])
+        s, turn = self.take_in(s, turn, d.get("heard", ()))
+        s = self.bind(s, turn, d)
+        over = {key: s["notes"][key] | dict(closed=dict(by="operator", evidence=d["evidence"]))
+                for key in bound_notes(s, turn)}
+        s = s | dict(active=without(s["active"], turn["role"]), notes=s["notes"] | over)
+        return self.dropped(s, turn | dict(status="cancelled"))
 
     def on_hold(self, s, d, at):
         """Keep an uncertain attempt exactly as it is until someone can explain it."""
@@ -295,7 +383,7 @@ class Rules:
         A proven attempt did nothing at all. When an operator vouches for it
         instead, the conversation may have moved.
         """
-        fields(d, ("role", "id", "evidence", "proven", "discard"))
+        fields(d, ("role", "id", "evidence", "proven", "discard"), ("anew",))
         pin(d["evidence"])
         role = name(d["role"])
         if role in s["active"]:
@@ -309,9 +397,19 @@ class Rules:
             if turn["session"] == d["discard"]:
                 require(turn["fresh"], "This conversation is older than the attempt")
                 s, turn = s | dict(sessions=without(s["sessions"], role)), turn | dict(session=None)
+        if d.get("anew"):
+            # Start over with the assignment. A new conversation also lost the notes since then.
+            require(turn["session"] is None or turn["status"] == "settled",
+                    "This turn goes on from its last request")
+            notes = {key: s["notes"][key] | dict(carried=[
+                logical for logical in s["notes"][key]["carried"] if logical != turn["logical"]])
+                for key in turn["noted"]}
+            s, turn = s | dict(notes=s["notes"] | notes), turn | dict(
+                request=turn["task"], noted=[], grounds=[])
         if d["proven"] is not True:
             return self.again(self.moved(s, role), turn, turn["request"])
-        return self.again(s, turn, turn["request"], unsent=turn["unsent"] + 1)
+        return self.again(s, turn, turn["request"], unsent=turn["unsent"] + 1,
+                          **self.ground(turn, d["evidence"], True))
 
     def on_drop(self, s, d, at):
         """Give up on an attempt. Whatever is due next starts from the current state."""
@@ -331,23 +429,41 @@ class Rules:
         require(s["paused"], "Not paused")
         return s | dict(paused=False)
 
+    @staticmethod
+    def note_key(s):
+        """The next ID that the harness gives by itself. Operators cannot choose one like it."""
+        return f"n{len(s['notes']) + 1}"
+
     def on_upgrade(self, s, d, at):
         """Move the job to other code. The journal checks and advances the release.
 
         An attempt whose driver died may still be open. The new code explains it.
         """
-        fields(d, ("source", "target", "adapter"))
+        fields(d, ("source", "target", "adapter"), ("review",))
         require(s["paused"], "Pause the job first")
         require(d["source"] != d["target"], "The job already uses this release")
-        return s | dict(adapter=text(d["adapter"], 4096))
+        review = d.get("review")
+        return s | dict(adapter=text(d["adapter"], 4096), reviewed=review and pin(review))
 
     def on_note(self, s, d, at):
-        """Steer a role. The note goes into every new request until it is closed."""
-        fields(d, ("role", "text"))
+        """Steer a role. Each of its conversations gets the note once, until it is closed.
+
+        A note that comes while the role works belongs to that turn first. With only,
+        it belongs to no other.
+        """
+        fields(d, ("role", "text"), ("key", "only"))
         self.role(s, name(d["role"]))
-        key = f"n{len(s['notes']) + 1}"
-        note = dict(role=d["role"], text=pin(d["text"]), at=at, carried=[], closed=None)
-        return s | dict(notes=s["notes"] | {key: note})
+        turn, key = s["active"].get(d["role"]), d.get("key")
+        require(turn or not d.get("only"), "This role has no unfinished turn")
+        require(key is None or not re.fullmatch("n[0-9]+", label(key)) and key not in s["notes"],
+                "That ID belongs to another note")
+        return self.write_note(s, key, d["role"], d["text"], at, only=bool(d.get("only")))
+
+    def write_note(self, s, key, role, body, at, *, only=False, by="operator"):
+        turn = s["active"].get(role)
+        note = dict(role=role, text=pin(body), at=at, by=by, turn=turn and turn["logical"],
+                    number=turn and turn["number"], only=only, carried=[], read=[], closed=None)
+        return s | dict(notes=s["notes"] | {key or self.note_key(s): note})
 
     def on_clear(self, s, d, at):
         fields(d, ("note", "evidence"))

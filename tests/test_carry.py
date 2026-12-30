@@ -64,6 +64,42 @@ class Carry(JobTest):
         self.assertNotIn(b"bring a conversation", second.prompt)
         self.assertEqual(self.agents.of("writer")[0].session, "copy-writer")
 
+    def test_a_whole_cluster_moves_in_from_another_controller(self):
+        """Its conversations are admitted to a desk, then take their seats around the same checkout."""
+        place = self.base / "checkout"
+        (place / ".git").mkdir(parents=True)
+        (place / "model.py").write_text("half done")
+        names = ("lead", "dynamics", "survey", "runs")
+        sample = plan(DESK, members={name: {"session": f"native-{name}", "profiles": {
+            "default": {"model": "example"}}} for name in names})
+        desk = self.job(sample, name="arrivals")
+        self.source = desk
+        self.agents.fork, owners = self._fork, {"lead", "runs"}
+
+        def adopt(role, session):
+            if role in owners:
+                raise Hold("The old writer still runs")
+            return {"end": session}
+
+        self.agents.adopt = adopt
+        for name in names:
+            if name in owners:
+                with self.assertRaisesRegex(Hold, "still runs"):
+                    desk.admit(name)
+                owners.discard(name)
+            desk.admit(name)
+        team = Job.create(self.base / "team", TEAM, adapter=self.agents, clock=self.clock, wait=self.clock.wait,
+                          goal=b"Finish the model.", work=place, carry={name: (desk, name) for name in names})
+        self.agents.table[("lead", 1)] = done("assign", workers=names[1:])
+        self.assertEqual(team.run()["phase"], "approved")
+        self.assertEqual({turn.role: (turn.session, turn.work) for turn in self.agents.calls if turn.number == 1},
+                         {"arbiter": (None, place)} | {name: (f"copy-{name}", place) for name in names})
+        self.assertIn(b"earlier work: dynamics, runs, survey.", self.agents.of("lead")[0].prompt)
+        self.assertEqual([fork[:3] for fork in self.forks], [
+            (name, f"native-{name}", {"end": f"native-{name}"}) for name in sorted(names)])
+        self.assertEqual((place / "model.py").read_text(), "half done")
+        self.assertTrue(views.verify(team)["verified"] and views.verify(desk)["verified"])
+
     def test_flows_and_desks_take_members_too(self):
         flow = self.seat(FLOW, name="flow", role="author")
         self.assertEqual(flow.run()["phase"], "done")

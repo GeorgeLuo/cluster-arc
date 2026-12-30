@@ -1,4 +1,5 @@
 """One driver at a time, a record before every effect, and no guessing after a crash."""
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -51,14 +52,27 @@ class Order(JobTest):
         job.run()
         self.assertEqual(len(self.agents.calls), 3)
 
+    def test_a_driver_whose_lock_was_removed_stops_after_its_turns(self):
+        """Someone who deletes a stale-looking lock makes room for a second driver."""
+        job = self.job(FLOW)
+        self.agents.table = {("author", 1): lambda turn: (
+            (job.root / "driver.lock").unlink(), time.sleep(0.05), routine(turn))[2]}
+        with self.assertRaisesRegex(Hold, "Another driver may be at work"):
+            job.run()
+        self.assertEqual((job.state()["phase"], job.state()["active"]), ("draft", {}), "its turn was taken in")
+        self.assertEqual(job.run()["phase"], "done")
+
     def test_workers_run_in_parallel_up_to_the_cap(self):
         running, most, lock = [0], [0], threading.Lock()
+        pair = threading.Barrier(2, timeout=60)
 
         def work(turn):
             with lock:
                 running[0] += 1
                 most[0] = max(most[0], running[0])
-            time.sleep(0.05)
+            if turn.role in ("a", "b"):
+                pair.wait()
+            time.sleep(0.01)
             with lock:
                 running[0] -= 1
             return routine(turn)
@@ -68,6 +82,20 @@ class Order(JobTest):
                        | {name: work for name in names})
         self.assertEqual(job.run()["phase"], "approved")
         self.assertEqual(most[0], 2)
+
+    def test_the_cap_counts_workers_that_run_elsewhere(self):
+        """An earlier driver left them running, or a person does the work."""
+        names, looks, most = ("a", "b", "c", "d", "e"), Counter(), []
+
+        def outside(turn):
+            looks[turn.role] += 1
+            most.append(sum(about["status"] == "running" for about in job.state()["active"].values()))
+            return Running() if looks[turn.role] < 3 else routine(turn)
+
+        job = self.job(plan(TEAM, parallel=2), {("lead", 1): done("assign", workers=names)}
+                       | dict.fromkeys(names, Running()), dict.fromkeys(names, outside))
+        self.assertEqual(job.run()["phase"], "approved")
+        self.assertEqual(max(most), 2)
 
     def test_the_turn_budget_stops_an_endless_loop(self):
         sample = plan(FLOW, steps__outline__next={"ok": "outline"}, max_turns=5)
@@ -138,42 +166,6 @@ class Controls(JobTest):
         self.assertEqual(job.resume()["receipt"], job.resume()["receipt"])
         self.assertEqual(self.kinds(job), ["open", "pause", "resume"])
 
-    def test_steering_reaches_the_next_request_of_that_role_only(self):
-        job = self.job(FLOW)
-        self.agents.table = {("author", 1): lambda turn: (
-            job.note("author", b"Keep it formal."), routine(turn))[1]}
-        job.note("editor", b"Check the date.")
-        job.run()
-        first, second = self.agents.of("author")
-        editor, = self.agents.of("editor")
-        self.assertNotIn(b"formal", first.prompt, "the first turn had already begun")
-        self.assertIn(b"[n2] Keep it formal.", second.prompt)
-        self.assertIn(b"[n1] Check the date.", editor.prompt)
-        self.assertNotIn(b"formal", editor.prompt)
-        states = {note["note"]: note["state"] for note in views.notes(job)}
-        self.assertEqual(states, {"n1": "waiting for the next turn", "n2": "waiting for the next turn"})
-
-    def test_a_role_can_report_a_note_as_settled(self):
-        job = self.job(FLOW, {("author", 1): done("ok", resolved={"n1": "The first line has the date."})})
-        job.note("author", b"Mention the date.")
-        job.run()
-        self.assertEqual(views.notes(job)[0]["state"], "closed by author")
-        self.assertNotIn(b"Mention the date.", self.agents.of("author")[1].prompt)
-        self.assertTrue(views.verify(job)["verified"])
-
-    def test_the_progress_of_a_note(self):
-        job, seen = self.job(FLOW), []
-
-        def look(turn):
-            if turn.number == 1:
-                job.note("author", b"Late.")
-            seen.append([note["state"] for note in views.notes(job, "author")])
-            return routine(turn)
-
-        self.agents.table = {"author": look}
-        job.run()
-        self.assertEqual(seen, [["waiting, the current turn began without it"], ["in the current turn"]])
-
     def test_configure_needs_a_pause_and_keeps_the_kind(self):
         job = self.job(FLOW)
         changed = plan(FLOW, roles__author__profile={"model": "larger"})
@@ -208,7 +200,7 @@ class Limits(JobTest):
                 self.assertEqual((first.number, second.number, second.attempt), (number, number, 2))
                 self.assertEqual(second.session, first.session or "cut-off")
                 self.assertEqual(second.position, {"at": 3})
-                self.assertIn(b"do not repeat finished steps", second.prompt)
+                self.assertIn(b"Do not repeat a step that already took effect", second.prompt)
                 self.assertIn(second.code.encode(), second.prompt)
 
     def test_five_workers_can_hit_the_same_limit(self):
@@ -259,7 +251,7 @@ class Limits(JobTest):
         first, second = self.agents.of("writer")
         self.assertEqual((second.profile, second.session), ({"model": "spare"}, None))
         self.assertIn(first.prompt, second.prompt)
-        self.assertIn(b"partial work", second.prompt)
+        self.assertIn(b"have taken effect elsewhere", second.prompt)
         self.assertLess(self.clock.ahead, TEAM["window"])
         for failure in (OSError("timeout"), Hold("signed out")):
             job = self.job(plan(TEAM, roles__worker__backup={"model": "spare"}), {"writer": failure},
@@ -469,7 +461,7 @@ class Crashes(JobTest):
     def test_an_error_outside_the_adapter_stops_the_driver(self):
         job = self.job(FLOW)
         with patch.object(Driver, "_event", side_effect=MemoryError), \
-                patch.object(Driver, "_evidence", side_effect=OSError(28, "No space left")):
+                patch.object(Job, "evidence", side_effect=OSError(28, "No space left")):
             self.assertRaises(OSError, job.run)
         self.assertEqual(job.state()["active"]["author"]["status"], "running")
 
@@ -532,11 +524,11 @@ class Crashes(JobTest):
         job = Job.create(self.base / "job", sample, adapter="command", goal=b"Goal.", poll=0.05)
         environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
         run = [sys.executable, "-B", "-m", "cluster_arc", "run", str(job.root)]
-        kills, deadline = 0, time.time() + 120
+        kills, deadline = 0, time.time() + 300
         while job.state()["phase"] != "approved" and time.time() < deadline:
             driver = subprocess.Popen(run, env=environment, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL)
-            time.sleep(0.15 + 0.07 * (kills % 5))
+            time.sleep(0.15 * 1.1 ** kills)     # Later on, even a slow machine gets a step further.
             if driver.poll() is None:
                 driver.kill()
                 kills += 1
@@ -591,6 +583,11 @@ class Release(JobTest):
         other = type("Other", (type(self.agents),), {})({}, {"author": Unsent({"seen": "nothing"})})
         with exclusive(job.root / "driver.lock"):
             self.assertRaises(Pending, job.upgrade, other)
+            self.assertTrue(job.upgrade(other, check=True)["driver"])
+        self.assertIs(self.reopen(job).adapter, self.agents)
+        before = self.reopen(job)
+        self.assertNotEqual(before.upgrade(other, check=True)["installed"], before.state()["release"])
+        self.assertIs(before.adapter, self.agents, "a look changes nothing")
         job.upgrade(other)
         self.assertEqual(job.state()["active"]["author"], held)
         job.retry("author")

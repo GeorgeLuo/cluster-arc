@@ -10,7 +10,7 @@ import unittest
 from cluster_arc import cli, messages
 from cluster_arc.records import sha
 from cluster_arc.streams import JsonLines, reader
-from support import TEAM, JobTest, plan, routine
+from support import TEAM, JobTest, done, plan, routine
 
 
 def event(identity="a", **changes):
@@ -239,6 +239,17 @@ class JobMessagesTest(JobTest):
         self.assertEqual(found, [m.text for m, _ in messages.Timeline().merge(
             messages.JobMessages(job)())])
         self.assertEqual(len(found), 5)
+
+    def test_an_answer_that_went_back_is_part_of_the_story(self):
+        job = self.job(TEAM, {("arbiter", 1, 1): done(text="Let us begin.")})
+        self.agents.table[("arbiter", 1, 2)] = lambda turn: (
+            job.note("arbiter", b"Two verses."), done("dispatch", "One verse.")(turn))[1]
+        job.run(once=True)
+        while job.state()["phase"] == "draft":
+            job.run(once=True)
+        rows = self.seen(messages.JobMessages(job))
+        self.assertEqual([(row["phase"], row["text"].split("\n")[-1]) for row in rows], [
+            ("progress", "Let us begin."), ("progress", "One verse."), ("final", "dispatch 1")])
 
     def test_the_operators_own_dispatch_is_part_of_the_story(self):
         job = self.job(plan(TEAM, roles__arbiter=None))

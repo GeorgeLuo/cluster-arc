@@ -221,16 +221,20 @@ class JobMessages:
         with Journal(self.job.path, self.job.rules) as journal:
             for row, receipt, s in journal.walk(self.state):
                 self.state = s
+                data, phase = row["data"], "final"
+                text = data.get("report")
                 if row["kind"] == "settle":
-                    turn = s["latest"][row["data"]["role"]]
+                    turn = s["latest"][data["role"]]
                 elif row["kind"] == "decide":
                     turn = dict(role="operator", number=s["round"] or 1, round=s["round"])
-                else:
-                    continue
-                self.finals.append(Message(
-                    receipt, row["utc"], phase="final",
-                    text=self.job.objects.read(row["data"]["report"]).decode(),
-                    **place(self.job, turn)))
+                elif row["kind"] == "continue":
+                    # An answer that went back to its author. The one that counts comes later.
+                    turn, phase = s["active"][data["role"]], "progress"
+                    text = self.job.objects.load(data["evidence"]).get("answer")
+                if text:
+                    self.finals.append(Message(
+                        receipt, row["utc"], phase=phase, text=self.job.objects.read(text).decode(),
+                        **place(self.job, turn)))
         snapshot.messages.extend(self.finals)
         return snapshot
 

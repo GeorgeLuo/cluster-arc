@@ -18,9 +18,18 @@ lists every event that led there. There are three ways on.
 
 | Command | Use it when |
 | --- | --- |
-| `settle JOB ROLE` | The turn did finish. The adapter reads the evidence again, and the result passes every normal check. |
+| `settle JOB ROLE` | The turn did finish, or can go on. The adapter reads the evidence again, and the result passes every normal check. |
 | `retry JOB ROLE` | Nothing came of the turn. The same request is sent again, word for word. |
 | `drop JOB ROLE REASON` | You cannot tell, or no longer care. The job goes on from its current state. In a team, the lead learns only that this worker did not finish. |
+
+An answer can also be held because it was of no use, for example without a decision after
+two reminders. Tell the role what is missing with `cluster-arc note JOB ROLE`, then use
+`settle`. The same turn goes on in its conversation, with your note.
+
+Do the same if something already took effect outside the files. Suppose that a role has
+published a change, but could not update the description that belongs to it. A `retry` would
+publish again. A note that says what is still open lets the same turn finish the rest, and
+the role is told not to repeat what is done.
 
 `settle --check` and `retry --check` show what the evidence allows, and change
 nothing. If others may act at the same time, add `--expect RECEIPT` with the receipt
@@ -39,13 +48,20 @@ $ cluster-arc retry poem writer --confirmed "The machine rebooted before the age
 Your reason is kept with the job and shown to no agent. The other roles never learn
 that there was a failed attempt, so it cannot distract them.
 
+If the provider turned the turn away, for example because it was signed out, `status` says
+so. Solve the cause, then use `retry`. A request that had already arrived in the conversation
+is not sent a second time. The role is asked to go on with it. Before anything is sent, the
+driver looks at the proof again, and holds the turn if it no longer stands.
+
 You can also take back a worker's result that the lead has not read yet, for example
 one that only says that its tools were broken. Pause the job first, then use `retry`.
 
 ## Stop a turn that went wrong
 
-`cluster-arc interrupt JOB ROLE` stops a running attempt, if the adapter supports it.
-The turn is then held. Follow with `drop` or `retry`.
+`cluster-arc interrupt JOB ROLE` stops a running attempt, if the adapter supports it. If a
+[note](teams.md#steer-a-running-team) waits for the role, it goes on with that. Otherwise a
+[question](members.md) ends, and any other turn is held. You can `settle` it to go on, `drop`
+it or `retry` it. After a clean stop, the role keeps its conversation in every case.
 
 If the attempt left files half changed, `cluster-arc restore JOB` puts the team's
 working directory back to the last recorded state. The files it replaces are kept in
@@ -69,18 +85,9 @@ started. `cluster-arc usage JOB --meters` shows the readings.
 ## New code
 
 A job is pinned to the exact code of this package and of its adapter. After an
-update, drivers refuse to run it until you accept the change.
-
-```sh
-cluster-arc example flow > plan.json
-cluster-arc create note --plan plan.json --adapter demo
-cluster-arc pause note
-cluster-arc upgrade note --adapter files
-cluster-arc resume note
-```
-
-Open turns keep their requests across an upgrade. Status, messages and controls work
-at any time.
+update, drivers refuse to run it until you accept the change with `upgrade`. A held turn
+stays held across the change, so an improved adapter can still settle it.
+[Update a deployment](deploying.md) describes the steps, and the way back.
 
 ## A lost or restored journal
 

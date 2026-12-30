@@ -4,7 +4,7 @@ A finished flow or team accepts questions in its own journal. So does a desk,
 which exists only to keep members available. Members do not block each other.
 """
 from .checks import fields, label, pin
-from .records import require
+from .records import digest, require
 from .turns import Rules
 
 
@@ -31,6 +31,21 @@ class Asks(Rules):
     def current(self, s, role):
         """The profile a member last ran with. One without a turn has that of the plan."""
         return (s["latest"].get(role) or self.role(s, role))["profile"]
+
+    def checkpoint(self, s):
+        """A digest of where the job stands and what comes next.
+
+        Two builds that agree on it can take over from each other. A later build has
+        to compute the same one for every journal of an earlier build.
+        """
+        turns = {role: [turn[key] for key in ("id", "kind", "status", "attempt", "request", "session")]
+                 for role, turn in s["active"].items()}
+        return digest(dict(
+            receipt=s["receipt"], phase=s["phase"], paused=s["paused"], due=self.due(s), turns=turns,
+            sessions={role: [kept["id"], kept["position"]] for role, kept in s["sessions"].items()},
+            questions={key: item["status"] for key, item in s["asks"].items()},
+            notes=[key for key, note in s["notes"].items() if not note["closed"]],
+            work=s.get("snapshot"), members=self.members(s)))
 
     def on_ask(self, s, d, at):
         fields(d, ("key", "role", "request", "profile"))
@@ -63,5 +78,6 @@ class Asks(Rules):
     def dropped(self, s, turn):
         if turn["kind"] != "ask":
             return super().dropped(s, turn)
-        item = s["asks"][turn["key"]] | dict(status="dropped")
+        status = "interrupted" if turn["status"] == "cancelled" else "dropped"
+        item = s["asks"][turn["key"]] | dict(status=status)
         return self._next(s | dict(asks=s["asks"] | {turn["key"]: item}), turn["role"])
