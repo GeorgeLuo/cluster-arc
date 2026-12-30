@@ -256,28 +256,68 @@ class Job:
             if path and entry.get("kind") != "ask" and not path.exists():
                 put(path, self.objects.read(entry["report"]))
 
-    def evidence(self, turn, **about):
+    def evidence(self, turn, *, retry=None, **about):
         """Save what an event is based on, with the digest of every file of the attempt."""
-        folder = self.root / "turns" / turn["id"]
-        files = scan(folder) if folder.exists() else {}
+        files = self._files(turn["id"])
+        if retry is not None:
+            self._check_refusal(turn, retry, files)
         return self.objects.save(dict(about, attempt=turn["id"], files=files))
+
+    def _files(self, attempt):
+        folder = self.root / "turns" / attempt
+        return scan(folder) if folder.exists() else {}
+
+    def _check_refusal(self, turn, found=None, files=None):
+        """Compare with the hold, using the exact scan about to be saved at commit."""
+        if turn["status"] != "held":
+            return
+        held = self.objects.load(turn["held"])
+        kept = held.get("outcome") or {}
+        if isinstance(found, Refused) or kept.get("status") == "refused":
+            if files is None:
+                files = self._files(turn["id"])
+            require(held["attempt"] == turn["id"] and held["files"].items() <= files.items(),
+                    f"The evidence of attempt {turn['attempt']} has changed, so nothing is sent again. "
+                    "Put it back, or drop the turn")
+            if found is not None and kept.get("session") and kept.get("status") == "refused":
+                require(isinstance(found, Refused) and found.session == kept["session"],
+                        "The refusal already placed this request in a conversation")
+
+    def _intact(self, ground):
+        try:
+            files = self.objects.load(ground["evidence"]).get("files", {})
+            return files.items() <= self._files(ground["id"]).items()
+        except (Hold, OSError):
+            return False
 
     def doubt(self, s, turn):
         """Look again at what justifies another attempt of this turn. Say why it no longer does."""
+        refused = turn.get("refusal")
         for ground in turn["grounds"]:
-            folder = self.root / "turns" / ground["id"]
-            try:
-                files = self.objects.load(ground["evidence"]).get("files", {})
-                intact = files.items() <= (scan(folder) if folder.exists() else {}).items()
-            except Hold:
-                intact = False
-            if not intact:
-                return f"The evidence of attempt {ground['attempt']} has changed, so nothing is sent again"
-            if ground["attempt"] == turn["attempt"] - 1:
-                earlier = turn | dict(id=ground["id"], attempt=ground["attempt"], status="running")
-                found = self.explain(s, earlier)
-                if isinstance(found, (Done, Running) + ((Continue, Limited) if ground["empty"] else ())):
-                    return f"Attempt {ground['attempt']} was not over or not empty after all"
+            attempt = ground["attempt"]
+            changed = f"The evidence of attempt {attempt} has changed, so nothing is sent again"
+            if not self._intact(ground):
+                return changed
+            pending = refused and refused["id"] == ground["id"]
+            if not pending and attempt != turn["attempt"] - 1:
+                continue
+            earlier = turn | dict(id=ground["id"], attempt=attempt, status="running")
+            known = s
+            if pending:
+                # The adapter must see the original prompt and position, before the refusal.
+                earlier |= dict(request=refused["request"], session=refused["session"])
+                known = s | dict(sessions=s["sessions"] | {turn["role"]: dict(position=refused["position"])})
+            found = self.explain(known, earlier)
+            if isinstance(found, (Done, Running) + ((Continue, Limited) if ground["empty"] else ())):
+                return f"Attempt {attempt} was not over or not empty after all"
+            if ground["empty"]:
+                if isinstance(found, (Unsent, Refused)):
+                    received = found.session if isinstance(found, Refused) else None
+                    expected = self.objects.read(turn["session"]).decode() if pending else None
+                    if received != expected:
+                        return f"Attempt {attempt} has conflicting evidence of delivery"
+                if not self._intact(ground):    # The files may have changed during inspection.
+                    return changed
         return None
 
     def post(self, s, note):
@@ -441,8 +481,13 @@ class Job:
         s = self.state()
         if role in s["active"]:
             s, turn = self._uncertain(role)
+            if turn.get("refusal"):
+                # A retry stopped by doubt never ran. Its emptiness cannot clear the earlier doubt.
+                doubt = self.doubt(s, turn)
+                require(not doubt, doubt)
         else:
             _, turn = self.rules.withdraw(s, name(role))
+        self._check_refusal(turn)
         found = self.explain(s, turn)
         proven = isinstance(found, (Unsent, Refused))
         require(not isinstance(found, Running), "The attempt still runs. Interrupt it first")
@@ -455,6 +500,8 @@ class Job:
                 raise Hold("The evidence holds a result. Use settle, or drop it")
         require(proven or confirmed,
                 "Nothing proves that this attempt had no effect. Confirm it yourself, or drop it")
+        if check or not proven:   # Proven retries check the final scan when they record the evidence.
+            self._check_refusal(turn, found)
         if check:
             return dict(role=role, attempt=turn["id"],
                         evidence=type(found).__name__.lower() if proven else "confirmed")
@@ -470,7 +517,7 @@ class Job:
         """What to record about an attempt that provably did nothing."""
         opened = found.session if isinstance(found, Unsent) else None
         return dict(self._discard(turn, opened and self.objects.save(opened)), proven=True,
-                    evidence=self.evidence(turn, proof=found.proof))
+                    evidence=self.evidence(turn, retry=found, proof=found.proof))
 
     @staticmethod
     def _discard(turn, session):

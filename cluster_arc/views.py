@@ -269,7 +269,7 @@ def _pins(data):
 
 def verify(job):
     """Replay the journal and check every byte it refers to."""
-    checked, evidence = set(), {}
+    checked, evidence, refusals = set(), {}, {}
     with Journal(job.path, job.rules) as journal:
         s = journal.check()
         for row, _ in journal.events():
@@ -280,6 +280,9 @@ def verify(job):
                 if key == "evidence" and row["kind"] in ("settle", "continue", "limit", "hold", "cancel", "retry"):
                     record = job.objects.load(pin)
                     if "files" in record:       # An operator's word has none.
+                        # A later retry must not replace the original refusal's file seals.
+                        if (record.get("outcome") or {}).get("status") == "refused":
+                            refusals[record["attempt"]] = record["files"]
                         evidence[record["attempt"]] = record["files"]
                 if key in ("inputs", "snapshot"):
                     for entry in job.objects.load(pin).values():
@@ -290,7 +293,8 @@ def verify(job):
     for attempt, files in evidence.items():
         folder = job.root / "turns" / attempt
         present = scan(folder) if folder.exists() else {}
-        require(files.items() <= present.items(), "The evidence of an attempt changed")
+        require(files.items() <= present.items() and refusals.get(attempt, {}).items() <= present.items(),
+                "The evidence of an attempt changed")
     job.check_custody()
     for path in job.reports():
         if hashfile(path) not in checked:

@@ -49,9 +49,11 @@ Your reason is kept with the job and shown to no agent. The other roles never le
 that there was a failed attempt, so it cannot distract them.
 
 If the provider turned the turn away, for example because it was signed out, `status` says
-so. Solve the cause, then use `retry`. A request that had already arrived in the conversation
-is not sent a second time. The role is asked to go on with it. Before anything is sent, the
-driver looks at the proof again, and holds the turn if it no longer stands.
+so. Solve the cause, then use `retry`. Both `retry --check` and `retry` check the files recorded
+with the refusal. If one is missing or changed, preserve the evidence and restore only from a
+verified copy. A request that already arrived gets a continuation instead of a second copy.
+Before sending either way, the driver checks the files again and asks the adapter about the
+original attempt. A late answer holds the turn and leaves later questions in the queue.
 
 You can also take back a worker's result that the lead has not read yet, for example
 one that only says that its tools were broken. Pause the job first, then use `retry`.

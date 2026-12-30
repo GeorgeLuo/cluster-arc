@@ -322,8 +322,9 @@ class Driver:
             if outcome.session:
                 return "continue", dict(
                     session=self.job.objects.save(outcome.session), profile=turn["profile"], usage=None,
-                    position=self._position(outcome), unreadable=False,
-                    evidence=self.job.evidence(turn, proof=outcome.proof), **self._go_on(s, turn, REFUSED))
+                    position=self._position(outcome), unreadable=False, refused=True,
+                    evidence=self.job.evidence(turn, retry=outcome, proof=outcome.proof),
+                    **self._go_on(s, turn, REFUSED))
         require(strict or not turn.get("interrupted"), "It was interrupted before it began")
         require(strict or turn["unsent"] < RESENDS, "This attempt never ran, like the ones before it")
         return "retry", self.job.unsent(turn, outcome)

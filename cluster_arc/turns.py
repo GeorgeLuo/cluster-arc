@@ -264,7 +264,7 @@ class Rules:
         turn = self.active(s, d, "issued")
         require(not self.closed(s, turn), "Admission is closed")
         s = s | dict(started=s["started"] + (turn["kind"] != "ask"))
-        return self.update(s, turn, status="running", started=at)
+        return self.update(s, without(turn, "refusal"), status="running", started=at)
 
     def on_settle(self, s, d, at):
         """Accept a verified result once, from its driver or after a hold."""
@@ -290,16 +290,25 @@ class Rules:
     def on_continue(self, s, d, at):
         """Go on in the same conversation, for a next segment, a readable reply or late notes."""
         fields(d, ("role", "id", "session", "profile", "evidence", "position", "usage",
-                   "request", "unreadable"), ("notes", "heard", "stopped"))
+                   "request", "unreadable"), ("notes", "heard", "stopped", "refused"))
         turn = self.active(s, d, "running", "held")
         require(not d.get("stopped") or turn.get("interrupted"), "Nobody interrupted this attempt")
         require(d["profile"] == turn["profile"], "The turn ran with other settings than requested")
         pin(d["evidence"])
         corrections = turn["corrections"] + bool(d["unreadable"])
         require(corrections <= CORRECTIONS, "The reply is still unreadable")
+        ground = {}
+        if "refused" in d:
+            require(d["refused"] is True and not d["unreadable"] and d["usage"] is None
+                    and not d.get("stopped") and not d.get("heard"), "Inconsistent refusal")
+            # Keep the old input until the follow-up actually starts, including across a pre-send hold.
+            kept = s["sessions"].get(turn["role"]) if turn["session"] else None
+            ground = self.ground(turn, d["evidence"], True)
+            ground["refusal"] = dict(id=turn["id"], request=turn["request"], session=turn["session"],
+                                     position=kept and kept["position"])
         s, turn = self.take_in(s, turn, d.get("heard", ()))
         s, turn = self.take_in(self.bind(s, turn, d), turn, d.get("notes", ()))
-        return self.again(s, turn, d["request"], session=d["session"], corrections=corrections)
+        return self.again(s, turn, d["request"], session=d["session"], corrections=corrections, **ground)
 
     def on_limit(self, s, d, at):
         """Record a verified usage limit. The turn keeps its place."""
