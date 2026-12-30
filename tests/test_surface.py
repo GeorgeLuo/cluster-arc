@@ -14,7 +14,7 @@ import unittest
 sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
 
 import cluster_arc  # noqa: E402
-from cluster_arc import (Job, adapters, bundle, cli, journal, process, records, sqlite_copy,  # noqa: E402
+from cluster_arc import (Job, adapters, bundle, checks, cli, journal, process, records, sqlite_copy,  # noqa: E402
                          streams, usage, views)
 from cluster_arc.job import KINDS  # noqa: E402
 from support import DESK, FLOW, TEAM, Clock, Script  # noqa: E402
@@ -93,6 +93,7 @@ def surface():
     for name in cluster_arc.__all__:
         yield from described("cluster_arc.", name, getattr(cluster_arc, name))
     yield from described("adapters.", "Command", adapters.Command)
+    yield from described("checks.", "exercise", checks.exercise)
     for module in MODULES:
         owner = module.__name__.rpartition(".")[2] + "."
         for name, thing in vars(module).items():

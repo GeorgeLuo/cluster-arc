@@ -142,6 +142,55 @@ Everything but `run` is optional.
 An adapter can consist of several files. Import the ones next to it with
 `from .helper import …`. They are pinned with it. List anything else it needs in `files`.
 
+## Try a tool before you send
+
+A listed tool may still be denied or wait for a prompt. If a turn depends on it,
+use a client that can exercise it **without a model call**. Run the check on each
+attempt, including resumes, with the same command, settings, working directory and
+permissions. Choose a harmless operation that leaves the conversation untouched.
+
+Here the client's `--tool checksum` mode accepts a fresh challenge on standard input.
+It must use the same noninteractive tool dispatcher as a normal turn. If the client
+cannot do that without sending a prompt, stop before dispatch.
+It reports the actual `tool`, `input`, `output`, `profile`, `session`, `interactive`
+flag and completion `status`. The adapter must get those fields from the client.
+A listing, a log message or the requested settings alone cannot prove execution.
+
+```python
+# probed.py
+import subprocess
+
+from cluster_arc import Inbox, checks
+from cluster_arc.adapters import Command
+from cluster_arc.records import canonical, decode, digest, put, require, sha
+
+
+class Adapter(Command):
+    probe_timeout = 10
+
+    def run(self, turn, say):
+        def call(challenge):
+            command = turn.profile["command"]
+            require(type(command) is list and command, "Expected an argument list")
+            request = dict(input=challenge, profile=turn.profile, session=turn.session)
+            result = subprocess.run([*command, "--tool", "checksum"],
+                                    input=canonical(request), cwd=turn.work, start_new_session=True,
+                                    capture_output=True, timeout=self.probe_timeout)
+            require(result.returncode == 0 and not result.stderr, "Tool check failed")
+            return decode(result.stdout)
+
+        seen = checks.exercise(turn, "checksum", call, lambda value: sha(value.encode()))
+        put(turn.folder / "probe.json", {"checksum": digest(seen)}, create_only=True)
+        require(not any(note.get("interrupt") for note in Inbox(turn).new()), "Interrupted before send")
+        return super().run(turn, say)
+```
+
+The timeout covers only the harmless call. `exercise` requires a completed,
+noninteractive result for this challenge and conversation with exactly the expected
+output. A failure holds the turn before the command adapter sends it. Fix the cause
+and use `retry` for a fresh check. A successful probe covers only this operation
+under the conditions just tested. See [the runnable offline client and tests](../tests/test_tool_probe.py).
+
 ## Talk to a running agent
 
 You do not have to. A note that comes during a turn is sent as soon as the turn ends, and only
