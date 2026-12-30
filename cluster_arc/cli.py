@@ -91,7 +91,7 @@ def parser():
     log.add_argument("--role")
     log.add_argument("--turn", type=int)
     log.add_argument("--id", help="only this question")
-    messages.options(verb("messages", "Show what the agents said. Also reads a directory of "
+    messages.options(verb("messages", "Show messages and verified handoffs. Also reads a directory of "
                           "projected .jsonl files."))
     verb("usage", "Show tokens per role.").add_argument(
         "--meters", action="store_true", help="also ask the adapter for the provider's meters")
@@ -212,7 +212,7 @@ def execute(args):
         show(view)
         return 2 if view["state"] == "held" else 0
     if verb == "messages":
-        return messages.display(messages.JobMessages(job), args)
+        return messages.display(messages.JobMessages(job, handoffs=not args.no_handoffs), args)
     if verb == "ask":
         key, _ = job.ask(args.role, stdin(), key=args.id, profile=args.profile)
         show(dict(id=key, role=args.role), sys.stderr)

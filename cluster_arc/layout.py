@@ -94,8 +94,12 @@ def body(text, width=None):
 def entry(msg, late, width=None, hue=None):
     """Render one self-contained message. A hue also enables bold marks."""
     final = msg.phase == "final"
-    parts = [(clock(msg.time), None), (msg.stream + "/" + msg.role, hue),
-             ("FINAL" if final else msg.phase, _BOLD if final else None)]
+    parts = [(clock(msg.time), None), (msg.stream + "/" + msg.role, hue)]
+    recipient = getattr(msg, "recipient", None)
+    if recipient:
+        parts.extend([("-> " + recipient, hue), (msg.handoff, None)])
+    if final or not recipient:
+        parts.append(("FINAL" if final else msg.phase, _BOLD if final else None))
     if late:
         parts.append(("LATE", _BOLD))
     for name in ("segment", "turn", "step"):
@@ -106,23 +110,27 @@ def entry(msg, late, width=None, hue=None):
 
 
 class Terminal:
-    """Choose wrapping and color for one output. Anything but a terminal gets neither."""
+    """Wrap only on a terminal. A pipe can opt in to color independently."""
 
-    def __init__(self, out):
+    def __init__(self, out, color="auto"):
         self.out = out
+        self.color = color
         self.hues = {}
 
     def style(self, stream, role):
+        style = {}
+        tty = False
         try:
-            if not self.out.isatty():
-                return {}
-            # Check every time, since a foreground tail can outlive a window size.
-            columns = os.get_terminal_size(self.out.fileno()).columns
+            tty = self.out.isatty()
+            if tty:
+                # Recheck for resizes. Leave a spare column for eager wrapping.
+                columns = os.get_terminal_size(self.out.fileno()).columns
+                if columns > 0:
+                    style["width"] = min(columns - 1, _WIDEST)
         except (AttributeError, OSError, ValueError):
-            return {}
-        # The spare column avoids an extra blank row on terminals that wrap eagerly.
-        width = min(columns - 1, _WIDEST) if columns > 0 else None
-        if os.environ.get("NO_COLOR") or os.environ.get("TERM", "dumb") == "dumb":
-            return dict(width=width)
-        return dict(width=width, hue=self.hues.setdefault(
-            (stream, role), _HUES[len(self.hues) % len(_HUES)]))
+            pass
+        auto = tty and os.environ.get("TERM", "dumb") != "dumb"
+        if not os.environ.get("NO_COLOR") and (
+                self.color == "always" or self.color == "auto" and auto):
+            style["hue"] = self.hues.setdefault((stream, role), _HUES[len(self.hues) % len(_HUES)])
+        return style

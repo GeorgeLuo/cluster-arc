@@ -7,6 +7,7 @@ cluster-arc create poem --plan plan.json --goal goal.md --adapter demo
 cluster-arc run poem
 cluster-arc messages poem -n 5
 cluster-arc messages poem --role arbiter --role lead
+cluster-arc messages poem --handoffs --role writer
 cluster-arc messages poem --json
 ```
 
@@ -15,9 +16,20 @@ cluster-arc messages poem --json
 is new. Press Ctrl-C to leave. The viewer cannot start, steer or slow down anything, so any
 number of people can watch.
 
-It shows what your adapter passed to `say` and the final answers. Prompts, hidden reasoning
-and tool output never get here. Terminal control sequences and text that looks like a
-credential are withheld as a precaution, but no filter finds every secret.
+Alongside visible progress and finals, the viewer labels journaled routes such as
+`poem/lead  -> writer  assignment` and `poem/writer  -> lead  reply`. A route
+means the harness recorded the handoff. It does not prove the recipient read it.
+`--role` matches either end. Use `--handoffs` for just the exchanges or
+`--no-handoffs` for the original progress and final records. Filtering precedes
+the global `-n` limit.
+
+Teams show dispatches, issued tasks, lead notes to active workers, returns, stops
+and review submissions. Only the task inside a matching worker packet is shown.
+An unknown packet format gets a placeholder. Desk questions stay private unless
+a trusted integration can identify a routed assignment and its matching reply.
+Ordinary operator questions, steering, internal instructions and raw traces are
+never used as handoff text. The same precautions against terminal controls and
+possible credentials apply to all visible text. No filter finds every secret.
 
 ## Reading the output
 
@@ -57,18 +69,23 @@ On a terminal, rows wrap at its current width, up to 100 columns. A wrapped
 row lines up with the text it continues. Resizing affects later entries only.
 Words longer than a row are cut, tabs become spaces and a wrapped line keeps at
 most half a row of indentation. Headings wrap between parts, never inside a time
-or label. Color marks each stream/role pair and may repeat after four. Set
-`NO_COLOR=1` or `TERM=dumb` to turn off color and bold.
+or label. Color marks each stream/role pair and may repeat after four.
+`--color auto` uses the terminal and its `TERM` setting. Use `--color never` to
+keep wrapping without color, or `--plain` to disable both. A nonempty `NO_COLOR`
+disables color even with `--color always`.
 
 Pipes and files get plain text without wrapping. Each line with text is four
 spaces followed by the original line, including tabs. Append `| cat` to see
 exact line breaks or copy long commands and links from a terminal. Messages can
 contain blank lines, so select whole entries by their headings instead.
 
+For a live color tail over SSH without allocating a terminal, run
+`ssh host 'cluster-arc messages poem --color always -n 20 -f'`.
+
 Use `--json` for programs. It has the fields of the [record format](#record-format) without the
 ID, optional values as null, normalized UTC time with nine fractional digits, the complete text
-and a boolean late field. It is never wrapped or colored. Neither format
-includes internal identities, file paths or raw rows.
+and a boolean late field. Only routed rows add `sender` (equal to `role`),
+`recipient` and `handoff`. JSON is never wrapped or colored.
 
 ## Ordering and repeats
 
