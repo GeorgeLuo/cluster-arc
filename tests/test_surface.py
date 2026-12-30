@@ -93,6 +93,7 @@ def surface():
     for name in cluster_arc.__all__:
         yield from described("cluster_arc.", name, getattr(cluster_arc, name))
     yield from described("adapters.", "Command", adapters.Command)
+    yield from described("adapters.", "check_deployment", adapters.check_deployment)
     yield from described("checks.", "exercise", checks.exercise)
     for module in MODULES:
         owner = module.__name__.rpartition(".")[2] + "."

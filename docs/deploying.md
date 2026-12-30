@@ -12,6 +12,62 @@ Install each version in a directory of its own and leave the old one in place. H
 `cluster-arc status JOB` shows the `release` that the job is pinned to. A driver with other
 code refuses to start.
 
+## Check the selected source before launch
+
+A new job will pin whichever build it imports, even a fallback installation.
+Use `cluster_arc.adapters.check_deployment` when a launcher must run a particular
+reviewed export. At review time, put the following record **outside** a clean source
+directory. Use absolute paths. `runtime` is the intended installed `cluster_arc`
+package directory, which can be separate from the export.
+
+```python
+# select_build.py
+from pathlib import Path
+import sys
+
+from cluster_arc.records import digest, hashfile, put, scan
+
+source, runtime, record = map(Path, sys.argv[1:])
+put(record, dict(source=str(source), tree=digest(scan(source)), runtime=str(runtime)),
+    create_only=True)
+print(hashfile(record))
+```
+
+Keep the printed SHA-256 with the independent approval. Supply it from a trusted
+launcher or pin it in the reviewed adapter. Never recompute it from the current
+selection at launch. Check before starting a driver and again in the process that
+will send each turn, including retries and resumes. For example, install this
+adapter next to `selection.json` with the approved value filled in.
+
+```python
+# guarded.py
+from pathlib import Path
+
+from cluster_arc.adapters import Command, check_deployment
+
+
+def check():
+    check_deployment(Path(__file__).with_name("selection.json"), "APPROVED_SHA256")
+
+
+class Adapter(Command):
+    def start(self, command, log):
+        check()
+        super().start(command, log)
+
+    def run(self, turn, say):
+        check()
+        return super().run(turn, say)
+```
+
+The check raises `Hold` on a missing or changed selection, changed source,
+different import directory or different package files. It compares the export's
+`records.scan` digest (including executable bits, excluding `__pycache__`) and its
+`cluster_arc/*.py` files against the installed release on disk. Use a link-free
+export and keep both trees and the selection immutable through launch. The caller
+still has to trust the interpreter, imports and approval process. The check cannot
+authenticate code already running in memory.
+
 ## Move a job to new code
 
 ```console

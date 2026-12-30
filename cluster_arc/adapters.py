@@ -12,8 +12,8 @@ import sys
 import types
 
 from . import process
-from .checks import fields
-from .records import Hold, canonical, digest, decode, hashfile, load, put, read, require, sha
+from .checks import fields, pin, text
+from .records import Hold, canonical, digest, decode, hashfile, load, put, read, require, scan, sha
 
 PACKAGE = Path(__file__).resolve().parent
 
@@ -267,6 +267,36 @@ class Command(Adapter):
 
 def package_release():
     return {path.relative_to(PACKAGE).as_posix(): hashfile(path) for path in sorted(PACKAGE.glob("*.py"))}
+
+
+def check_deployment(selection, expected):
+    """Check a trusted selection against the source export and this Python installation.
+
+    The caller supplies the SHA-256 of the reviewed selection independently. Call again
+    at launch, including in a new process. A job's release alone could pin a fallback.
+    """
+    pin(expected)
+    require(isinstance(selection, (str, os.PathLike)) and Path(selection).is_absolute(),
+            "Use an absolute deployment selection")
+    selection = Path(selection)
+    try:
+        raw = read(selection, 16 << 10)
+        require(sha(raw) == expected, "The deployment selection changed")
+        chosen = fields(decode(raw), ("source", "tree", "runtime"))
+        require(chosen["runtime"] == str(PACKAGE), "Running a different Cluster Arc installation")
+        source = Path(text(chosen["source"], 4096))
+        files = scan(source)
+        require(digest(files) == pin(chosen["tree"]), "The selected source changed")
+        require(all("sha256" in entry for entry in files.values()), "Use a source export without links")
+        modules = {name.removeprefix("cluster_arc/"): entry["sha256"] for name, entry in files.items()
+                   if name.startswith("cluster_arc/") and name.endswith(".py")}
+        require("__init__.py" in modules and modules == package_release(),
+                "The installed package differs from the selected source")
+        require(files == scan(source) and modules == package_release() and hashfile(selection) == expected,
+                "The deployment changed during verification")
+    except OSError as exc:
+        raise Hold("Cannot read the deployment selection, source or package") from exc
+    return expected
 
 
 def load_adapter(name, root):
