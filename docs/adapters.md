@@ -249,6 +249,40 @@ SQLite, `cluster_arc.sqlite_copy.snapshots` copies closed databases together wit
 write-ahead logs, lets SQLite recover the copy, and checks that no committed page was lost.
 Copying the main file alone can silently drop the latest messages.
 
+### Check a retained position
+
+Read the closed index before resuming, while holding the provider's lifecycle lock.
+No connection to the original files may remain open. Here the provider stores one
+integer position per session. Read only the private copy and use the result **after**
+the context exits. The exit check catches a change during the read.
+
+```python
+# retained.py
+from contextlib import closing
+import sqlite3
+
+from cluster_arc import checks
+from cluster_arc.records import require
+from cluster_arc.sqlite_copy import snapshots
+
+
+def position(index, scratch, session):
+    with snapshots([index], scratch) as (folder, _):
+        uri = (folder / index.name).as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute("pragma trusted_schema=off")
+            rows = db.execute("select position from threads where id = ? limit 2", (session,)).fetchall()
+    require(len(rows) == 1, "Expected one position for this session")
+    return checks.count(rows[0][0])
+```
+
+After confirming exclusive custody, `adopt` can return
+`position(index, self.storage, session)`. Before sending, compare the new reading with
+`turn.position`. Stop if the position is unknown or differs. Record the new position in
+`Done` after the client closes. If both sidecars disappeared, even a valid main file can
+be stale. Initial admission then needs independent evidence of the correct boundary.
+See [the resume test](../tests/test_wal_resume.py) for a working desk example.
+
 ## Hand turns to people: `--adapter files`
 
 Someone reads `JOB/turns/ID/request.json` and answers it with a return as above.
