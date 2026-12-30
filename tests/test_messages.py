@@ -7,8 +7,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from cluster_arc_team import messages
-from cluster_arc_team.streams import JsonLines, read_small
+from cluster_arc import cli, messages
+from cluster_arc.records import sha
+from cluster_arc.streams import JsonLines, reader
+from support import TEAM, JobTest, done, plan, routine
 
 
 def event(identity="a", **changes):
@@ -32,7 +34,7 @@ class MessagesTest(unittest.TestCase):
         messages.options(options)
         out, err = StringIO(), StringIO()
         self.assertEqual(0, messages.display(
-            messages.Directory(self.root), options.parse_args(list(args) + ([] if human else ["--jsonl"])),
+            messages.Directory(self.root), options.parse_args(list(args) + ([] if human else ["--json"])),
             wait=action, out=out, err=err))
         self.issues = err.getvalue()
         if human:
@@ -133,6 +135,29 @@ class MessagesTest(unittest.TestCase):
         self.file.write_bytes(b'{"e":5}\n{"f":6}\n')
         self.assertEqual(reader.read(self.file), [{"e": 5}, {"f": 6}])
 
+    def test_reading_on_from_a_known_position(self):
+        class Accumulator(list):
+            add = list.append
+
+        known, new = b'{"before":1}\n', b'{"after":1}\n'
+        self.file.write_bytes(known + new[:-1])
+        stream = JsonLines(Accumulator, start=(len(known), sha(known)))
+        self.assertEqual(stream.read(self.file), [])
+        with self.file.open("ab") as out:
+            out.write(b"\n")
+        self.assertEqual(stream.read(self.file), [{"after": 1}])
+        for changed in (new, b'{"before":2}\n' + new):
+            self.file.write_bytes(changed)
+            self.assertRaises(ValueError, stream.read, self.file)
+        self.assertRaises(ValueError, JsonLines(Accumulator, start=(2, sha(b'{"'))).read, self.file)
+
+    def test_a_missing_directory_is_reported(self):
+        self.root = self.root / "gone"
+        out, err = StringIO(), StringIO()
+        options = argparse.Namespace(follow=False, last=None, json=False, role=None)
+        self.assertEqual(messages.display(messages.Directory(self.root), options, out=out, err=err), 1)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", "coverage unavailable-source=1\n"))
+
     def test_links_and_special_files(self):
         self.file.write_bytes(line())
         (self.root / "link.jsonl").symlink_to(self.file)
@@ -143,7 +168,8 @@ class MessagesTest(unittest.TestCase):
         self.assertIn("unavailable-stream=2", self.issues)
         (self.root / "dir").symlink_to(self.root)
         with self.assertRaises(OSError):
-            read_small(self.root / "dir" / "a.jsonl")
+            with reader(self.root / "dir" / "a.jsonl"):
+                self.fail("followed a link")
 
     def test_no_replay_on_reset_and_identical_separate_messages(self):
         self.file.write_bytes(line() + line("b"))
@@ -161,14 +187,97 @@ class MessagesTest(unittest.TestCase):
     def test_cli_and_broken_consumer(self):
         self.file.write_bytes(line())
         with contextlib.redirect_stdout(StringIO()) as stream:
-            self.assertEqual(messages.main([str(self.root), "--json"]), 0)
+            self.assertEqual(cli.main(["messages", str(self.root), "--json"]), 0)
             self.assertEqual(json.loads(stream.getvalue())["text"], "hello")
         with contextlib.redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-            messages.main([str(self.root), "-n", "-1"])
+            cli.main(["messages", str(self.root), "-n", "-1"])
 
         class Closed(StringIO):
             def write(self, value):
                 raise BrokenPipeError
 
         self.assertEqual(messages.display(messages.Directory(self.root),
-                         argparse.Namespace(follow=True, last=None, jsonl=False), out=Closed()), 0)
+                         argparse.Namespace(follow=True, last=None, json=False, role=None), out=Closed()), 0)
+
+
+class JobMessagesTest(JobTest):
+    """The viewer needs no adapter code of its own. Every job writes the same records."""
+
+    def seen(self, source, *args):
+        parser = argparse.ArgumentParser()
+        messages.options(parser)
+        out = StringIO()
+        messages.display(source, parser.parse_args([*args, "--json"]), out=out, wait=lambda _: False)
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_progress_and_finals_of_every_role_in_order(self):
+        job = self.job(TEAM)
+
+        def talk(turn, say):
+            say(f"{turn.role} begins")
+            say("   ")
+            return routine(turn)
+
+        self.agents.run = talk
+        job.run()
+        rows = self.seen(messages.JobMessages(job))
+        self.assertEqual([(r["role"], r["phase"]) for r in rows[:4]], [
+            ("arbiter", "progress"), ("arbiter", "final"), ("lead", "progress"), ("lead", "final")])
+        self.assertEqual(rows[0]["text"], "arbiter begins")
+        self.assertEqual({r["segment"] for r in rows}, {"round-0", "round-1"})
+        self.assertEqual({r["stream"] for r in rows}, {"job"})
+        self.assertFalse(any(r["late"] for r in rows))
+
+    def test_a_reader_that_follows_sees_each_message_once(self):
+        job = self.job(TEAM)
+        source = messages.JobMessages(job)
+        timeline = messages.Timeline()
+        found = []
+        while job.run(once=True)["phase"] != "approved":
+            found += [m.text for m, _ in timeline.merge(source())]
+        found += [m.text for m, _ in timeline.merge(source())]
+        self.assertEqual(found, [m.text for m, _ in messages.Timeline().merge(
+            messages.JobMessages(job)())])
+        self.assertEqual(len(found), 5)
+
+    def test_an_answer_that_went_back_is_part_of_the_story(self):
+        job = self.job(TEAM, {("arbiter", 1, 1): done(text="Let us begin.")})
+        self.agents.table[("arbiter", 1, 2)] = lambda turn: (
+            job.note("arbiter", b"Two verses."), done("dispatch", "One verse.")(turn))[1]
+        job.run(once=True)
+        while job.state()["phase"] == "draft":
+            job.run(once=True)
+        rows = self.seen(messages.JobMessages(job))
+        self.assertEqual([(row["phase"], row["text"].split("\n")[-1]) for row in rows], [
+            ("progress", "Let us begin."), ("progress", "One verse."), ("final", "dispatch 1")])
+
+    def test_the_operators_own_dispatch_is_part_of_the_story(self):
+        job = self.job(plan(TEAM, roles__arbiter=None))
+        job.decide("dispatch", b"Begin with the title.")
+        row, = self.seen(messages.JobMessages(job))
+        self.assertEqual((row["role"], row["text"]), ("operator", "Begin with the title."))
+
+    def test_one_role_at_a_time(self):
+        job = self.job(TEAM)
+        job.run()
+        source = messages.JobMessages(job)
+        self.assertEqual([r["role"] for r in self.seen(source, "--role", "lead")], ["lead", "lead"])
+        self.assertEqual([r["role"] for r in self.seen(source, "--role", "lead", "--role", "writer",
+                                                       "-n", "2")], ["writer", "lead"])
+
+    def test_progress_is_sanitized_and_private(self):
+        job = self.job(TEAM)
+
+        def leak(turn, say):
+            say("token=hidden-value")
+            return routine(turn)
+
+        self.agents.run = leak
+        job.run(once=True)
+        path = job.root / "messages/arbiter.jsonl"
+        self.assertNotIn(b"hidden-value", path.read_bytes())
+        self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

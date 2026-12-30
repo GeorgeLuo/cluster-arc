@@ -8,7 +8,7 @@ import termios
 import unittest
 from unittest import mock
 
-from cluster_arc_team import layout, messages
+from cluster_arc import layout, messages
 
 
 def message(**changes):
@@ -85,7 +85,7 @@ class LayoutTest(unittest.TestCase):
         pending = [messages.Snapshot(list(scan)) for scan in scans]
         err = StringIO()
         self.assertEqual(0, messages.display(
-            lambda: pending.pop(0), argparse.Namespace(follow=True, last=None, jsonl=jsonl),
+            lambda: pending.pop(0), argparse.Namespace(follow=True, last=None, json=jsonl, role=None),
             out=out, err=err, wait=wait or (lambda _: bool(pending))))
         self.assertEqual(err.getvalue(), "")
 
@@ -122,7 +122,7 @@ class LayoutTest(unittest.TestCase):
         text = self.terminal(72, STREAM, [LATE])
         self.assertEqual(re.sub(r"\x1b\[[0-9;]+m", "", text), AT_72)
         guide = Path(__file__).parents[1] / "docs" / "messages.md"
-        self.assertIn(f"~~~text\n{AT_72}~~~\n", guide.read_text(encoding="utf-8"))
+        self.assertIn(f"```text\n{AT_72}```\n", guide.read_text(encoding="utf-8"))
         for part in ("\x1b[1;36mworker/editor\x1b[0m", "\x1b[1;33mworker/reviewer\x1b[0m",
                      "\x1b[1;35marchive/librarian\x1b[0m", "\x1b[1mFINAL\x1b[0m",
                      "\x1b[1mLATE\x1b[0m"):

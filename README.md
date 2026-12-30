@@ -1,241 +1,106 @@
 # Cluster Arc
 
-Run a small workflow one action at a time or continuously, with the same local
-journal and a durable request before each effect. Requires Python 3.11+ on a
-POSIX host with local SQLite, hard links and advisory file locks. No service or
-third-party runtime packages are needed.
+Give a goal to a team of agents, close your laptop, and come back to work that
+one of them has checked and you can trace.
 
-For a chronological view across roles, see [Follow a team's visible
-output](docs/messages.md). The foreground reader supports history, last N,
-live follow and JSON Lines.
+* **An independent reviewer.** An arbiter writes each assignment. A lead carries
+  it out through parallel workers. The arbiter then judges the files, and either
+  approves them or sends the team back with a correction.
+* **Nothing is paid for twice.** Each turn is recorded before it is sent. After
+  a crash, a lost connection or a usage limit the job goes on where it was. If
+  nobody can tell what happened to a turn, it is held for you and not repeated.
+* **Members that stay.** Every conversation remains available. Ask the reviewer
+  a question next week, or give it a seat in the next team with all it remembers.
+* **You stay in charge.** Watch everyone in one timeline. Pause, tell a role
+  something while it works, or rerun a single failed turn without the rest of the
+  team noticing.
+* **Any model or CLI.** You supply one small adapter. The rest is plain Python
+  with no dependencies, no service and no database server.
 
-The [persistent team API](docs/teams.md) supports named worker batches,
-one-use claims, verified deliveries, joins and explicit continuation after
-a halt. It leaves process execution to the host.
+It needs Python 3.11 or newer and is tested on Linux. Keep jobs on a local disk,
+because they rely on file locks and SQLite.
 
-[Independent review rounds](docs/rounds.md) add a separate dispatch author
-and reviewer, verified handoffs, corrective rounds and shared capacity holds.
+## Try it without a model
 
-[Duplicate an approved team](docs/duplicate.md) with a new name and goal.
-Repeat `--carry ROLE` for each conversation to continue. Other roles start fresh.
+The built-in demo agents are scripted. They write a small poem and need two
+rounds, because the first candidate is incomplete.
 
-[Retry an interrupted worker](docs/rounds.md#retry-a-worker-turn) by role
-when the host can prove the attempt never executed the assignment.
+```sh
+python3 -m pip install .          # or use python3 -m cluster_arc from the checkout
+echo "Write poem.txt, four lines about the sea." > goal.md
+cluster-arc example team > team.json
+cluster-arc create poem --plan team.json --goal goal.md --adapter demo
+cluster-arc run poem
+cluster-arc messages poem
+```
 
-[Ask any retained member](docs/inquiries.md) with
-`cluster-arc ask TEAM ROLE < question.txt`. Follow-ups continue that member's
-conversation. Reconnect by request ID while the approved workflow stays closed.
-If setup stopped after approval, [finish the passive channel](docs/inquiries.md#finish-interrupted-setup-after-approval)
-without restarting the team.
+The team has finished, but its members are still there.
 
-[Transfer a single retained member](docs/single.md) to a named owner at a
-committed checkpoint. Keep the existing inbox, verify one acknowledgment
-and accept new tasks on demand.
+```sh
+echo "Which lines did you write last?" | cluster-arc ask poem writer
+echo "Write a second poem, about the wind." > next.md
+cluster-arc duplicate poem poem-2 --goal next.md --carry arbiter
+```
 
-## Try it from the checkout
+`duplicate` starts the next team from the approved files. This one keeps the
+arbiter, with everything it remembers, and gets a new lead and new workers.
 
-~~~sh
-job=$(mktemp -d)
-python3 -m cluster_arc init "$job"
-python3 -m cluster_arc resume "$job"
-python3 -m cluster_arc step "$job"
-python3 -m cluster_arc status "$job"
-python3 -m cluster_arc run "$job"
-python3 -m cluster_arc history "$job" --limit 3
-python3 -m cluster_arc verify "$job"
-~~~
+## Run your own agents
 
-The example counts words in three tasks. Each command prints JSON. A new run
-starts paused. `step` attempts one action. `run` stays in the foreground, polling a
-pending file request until its return arrives, a hold occurs or work pauses or
-finishes. `status` separates the driver lease, pause flag and pending intent.
-A hold exits 2. A competing driver exits 3. Inspect the JSON for pending work
-after a successful step.
+An adapter runs one turn and says what happened. The shortest one is a program
+that reads a JSON request and prints a JSON answer. Name it in the plan and use
+`--adapter command`, or write a Python class for full control.
+[Adapters](docs/adapters.md) has a complete example of each.
 
-## Choose work and runtimes
+For a real job, start the driver in the background. It survives a disconnect.
 
-`python3 -m cluster_arc example` prints a complete plan. Edit a private copy
-and use `init "$job" --plan plan.json`. Each step has a task and a table mapping
-allowed result labels to the next step or `done`. The staff object assigns one role
-per step and one profile per role. Use `pause` to stop progress at the next action
-boundary. `drain` also waits for the driver lock to clear and returns the pause
-snapshot verified under that lock. A changed journal receipt during the wait
-puts the command on hold. A later operator action can change the state again.
-Check `status` for current conditions. Both commands preserve existing work.
-While paused and without an outstanding intent, `configure "$job" staff.json`
-accepts the complete staff object for future actions. Resume explicitly.
+```console
+$ cluster-arc start release-notes
+$ cluster-arc status release-notes
+{"job": "release-notes", "kind": "team", "state": "running", "waiting_for": ["writer turn 2, running since …"], …}
+$ cluster-arc messages release-notes -n 20 --follow
+$ cluster-arc wait release-notes
+```
 
-The local adapter is the offline counter. The file adapter passes model, effort
-and an optional memory cap in MiB to a trusted external worker. The worker must
-enforce requested settings and report its observed identity. A persistent profile
-can resume its previous verified session. A changed profile starts clean. Fresh
-sessions may never reuse an old identity. The prompt keeps a stable prefix and
-appends the changing task and recent handoffs as JSON. `history` and `memory_bytes`
-bound the number and encoded size of prior handoffs. Use opaque artifact
-references for larger material. The coordinator never opens them.
+`status` answers the question you have when you come back: what is it doing, and
+is it waiting for me? `jobs` shows the same for every job in a directory. `wait`
+returns when a job is finished or needs you, with exit code 2 if a turn is held.
 
-## Queue context for a role
+## Three kinds of job
 
-~~~sh
-printf '%s\n' 'Check the index against the final outline.' |
-  python3 -m cluster_arc context-add "$job" author --reason -
-python3 -m cluster_arc context-list "$job" author
-python3 -m cluster_arc context-trace "$job" author --all
-python3 -m cluster_arc context-clear "$job" ITEM_ID --reason 'Checked by the editor'
-python3 -m cluster_arc context-list "$job" --all
-~~~
+| Kind | Use it for |
+| --- | --- |
+| [team](docs/teams.md) | A goal that needs review. An arbiter, a lead and workers go round until the result is approved. You can take the arbiter's seat yourself. |
+| [flow](docs/flows.md) | A known sequence of steps. The result of each step picks the next one. |
+| [desk](docs/members.md) | Members that only answer questions. Also a home for a conversation that you want to move here from somewhere else. |
 
-A note goes into the next newly prepared prompt for that role. It remains open
-on subsequent activations until cleared. A pause, retry, or later operator edit
-leaves a prepared request unchanged. Notes are private run data. Each can be up
-to 2,048 UTF-8 bytes. An oversized batch holds the action for operator review.
+They share one directory layout, one journal format and the same commands. A
+member of one job can [take a seat in another](docs/members.md#give-a-member-a-seat-in-another-job).
 
-Use `context-trace` to check timing without printing private note text. An open
-item is `deferred` if the current request for that role was already prepared
-without it, `prepared` if included, and `queued` when waiting for another
-activation. A missing current delivery record gives `unknown`. The trace lists
-the original intent sequence for each activation and any committed outcome.
-A verified return confirms a successful matching receipt. Only an explicit
-resolution closes a note. Historical deferrals require strictly ordered times.
-Use `--all` to include closed items.
+## When something goes wrong
 
-A file adapter receives `context` in the JSON prompt suffix. To let the recipient
-resolve an item, copy the delivery and item IDs into the verified `ok` return
-and include a supporting observation of at least three words for each item.
+| What happened | What the job does | What you do |
+| --- | --- | --- |
+| The driver or the machine stopped | Asks the adapter what became of open turns | `start` it again |
+| A usage limit was reached | Waits for the reset, or hands the turn to a backup you named | Nothing |
+| A reply had no readable decision | Sends it back to the same conversation, twice at most | Nothing |
+| A turn ended without explanation | Holds it and starts nothing new | `settle`, `retry` or `drop` it |
 
-~~~json
-{"context_resolution": {"delivery": "<delivery>", "items": [
-  {"id": "<item id>", "evidence": "The index matches all twelve headings."}
-]}}
-~~~
+[Recovery](docs/recovery.md) explains the choices. The rule behind all of them is
+short. A turn is recorded before it is sent, and it is only sent again if there
+is evidence, or your word, that nothing came of it.
 
-Resolution takes effect when the matching result commits. Omit unaddressed
-items. The harness checks the recipient, delivery and evidence format. The
-trusted adapter and operator remain responsible for the substance of evidence.
+## More
 
-## Connect a file adapter
+* [Update a deployment](docs/deploying.md), go back, or move a running cluster in
+* [Follow what the agents say](docs/messages.md), live or as JSON
+* [Use it from Python](docs/library.md), including the journal format
+* `cluster-arc --help` lists every command, and `cluster-arc COMMAND --help` its options
 
-Read `work/<id>/request.json` under the private run directory. Dispatch once per
-ID and reconcile the same ID on restart. The request contains the prompt, role,
-runtime, resume identity and assignment digest. Only a trusted adapter should
-supply a return. Copy the request ID and assignment digest, supply a permitted
-outcome and report the actual role, model, effort, session and memory cap. For
-example, with a file profile using default settings the return has this shape.
+A job directory is private. It holds prompts, answers and conversation handles
+in the clear, so keep it out of version control. The harness trusts your account
+and your adapter. Its digests reveal accidents and drift, not an attacker who
+can write to the directory.
 
-~~~json
-{
-  "id": "<request id>",
-  "assignment": "<assignment digest>",
-  "identity": {
-    "role": "author", "model": null, "effort": null,
-    "session": "<verified identity>", "limit_mib": null
-  },
-  "outcome": "ok",
-  "summary": "Counted seven words.",
-  "artifacts": ["ref:word-list"],
-  "log": ["Complete private adapter output goes here."],
-  "usage": {"scope": "delta", "total": {"input": 20, "cache_read": 5, "output": 3}}
-}
-~~~
-
-Use `receive "$job" return.json` to validate and seal the exact bytes (up to
-64 MiB). `run` or the next `step` consumes the return. Keep the directory owner-only
-and outside version control. The journal and files contain private material.
-The local account and adapter form the trust boundary. Digests detect drift
-but cannot authenticate the account controlling those files.
-
-Usage and logs are optional. `input` includes cache reads and writes. For disjoint
-measurements, send `fresh`, `cache_read` and `cache_write`. A delta can include
-`samples` and a covering `total`, which is checked against the samples and counted
-once. For session totals use `scope` set to `cumulative`, the matching `session`
-and a `total` object. Set `reset` to true after a counter reset. An absent baseline
-or missing measurement stays unknown. `history` reports the selected window only.
-
-If a request is missing, pause and reconcile externally. Only after confirming
-the original ID was never submitted, use
-`restore "$job" ID --confirmed-absent EVIDENCE` to publish the same request.
-An uncertain outcome must remain on hold. For an upgrade or rollback, drain,
-verify that the chosen version reads the journal and pending assignment, then
-resume under one driver. Reverting a journal could repeat external work.
-
-## Claim a single external action
-
-A trusted adapter can call `cluster_arc.records.put(path, request, create_only=True)`
-under the workflow lock before starting an external action. Use a stable path
-for the recorded intent. Only a successful first publication permits the caller
-to proceed. Every existing record raises `Hold`, including an identical request.
-The default `put` behavior still allows identical repeats.
-
-A crash may leave the record in place before the action starts. Keep the record
-and reconcile the original action through independent evidence. A claim cannot
-prove that an external action ran or completed. Protect claims from removal or
-replacement and keep them across restarts. Combining `create_only` with `change`
-is invalid.
-
-## Transfer a settled file request
-
-Custom trusted actions can use `cluster_arc.capacity` for a one-use handoff
-when a primary adapter has exhausted its allowance. This is an opt-in library.
-The example plan, CLI and normal file return checks stay unchanged.
-
-Use a dedicated owner-only directory for one execution lane. Hold the host's
-workflow lock while matching the active assignment, checking that all writers
-have stopped and publishing or consuming a transfer. The host authenticates
-the evidence, enforces the same role permissions and preserves all files.
-
-~~~python
-from cluster_arc.capacity import Store, offer
-
-lane = Store(private_directory)
-ticket = offer(attempt, proof, backup)
-lane.publish(ticket, at=current_second)
-claim = lane.take(ticket, checkpoint=verified_checkpoint, at=claim_second)
-# Deliver the original request once, only on a successful take.
-# After independently verifying the returned artifacts, record their seal.
-receipt = lane.finish(ticket, result)
-~~~
-
-- `attempt` contains the role label, a `runtime` profile and the SHA-256
-  commitments `action`, `assignment`, `request`, `scope`, `initial`, `checkpoint`,
-  `instance` and `seal`. Preserve the starting inventory and the last settled
-  checkpoint separately. The slot is keyed by action and role.
-- Both profiles (`runtime` and `backup`) contain adapter, model and effort labels
-  and an opaque `seat` digest. Use separate adapters and seats.
-- `proof` contains `attempt` (the canonical digest of the attempt), an independent
-  `evidence` digest, integer UTC seconds `ended` and `expires`, a positive
-  terminal `exit`, true `verified` and `settled`, false `success` and a structured
-  `limit`. A rejected `five_hour` resource needs an integer `reset` after the
-  stop and at least as late as expiry. A rejected `credits` resource needs
-  integer `remaining` equal to zero. Both require `status` equal to `rejected`.
-  Warnings, diagnostics, unknown usage and elapsed time grant no authority.
-- `result` contains `claim` (its canonical digest), the observed backup
-  `runtime`, a fresh `instance` digest, the same `scope`, the checkpoint as
-  `before`, the returned `after` inventory digest, a new `seal` digest, true
-  `verified`, `settled` and `success`, and integer `exit` equal to zero.
-
-Use `cluster_arc.records.digest` for canonical JSON commitments. Verify the
-claim against independent observations of the executor and returned bytes.
-Only the host can commit a result into its workflow. Retain both identities.
-`lane.inspect(ticket["slot"])` returns the saved ticket, claim and result with
-missing stages set to `None`. An unused slot gives `None`. Use `lane.entries()`
-to reconcile all saved records with the workflow journal and `lane.outstanding()`
-to find the sole unfinished transfer. A read-only observer can use
-`lane.completed(slot)` to verify one sealed result without taking a writer lock.
-The host must still verify its journal and the rest of the lane before acting.
-
-Each backup needs a new instance, separate from primary instances in the same
-lane. A second take is refused even after a crash. Keep the directory and
-journal intact during reconciliation. A missing or damaged record calls for
-independent recovery evidence. See `tests/test_capacity.py` for complete
-synthetic records and interrupted deliveries.
-
-For custom trusted actions use `Workflow`, `Ledger`, `advance` and `drive` directly.
-Hooks must replay deterministically. Each action receives the saved intent and
-must reconcile its ID before submitting work. Raise `Pending` to poll or `Hold`
-for operator intervention. Run tests with `python3 -m unittest discover -s tests`.
-
-### Switch a service to another build
-
-For an adapter that runs as a service, [check and select the build](docs/switch.md)
-at a paused checkpoint. The same command can select an existing build again or
-return to a previous one without rewinding work.
+Run the tests with `python3 -m unittest discover -s tests`. They need no network,
+and they run the commands in this documentation.

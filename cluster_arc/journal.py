@@ -1,148 +1,165 @@
-"""A small replayable state machine over an append-only SQLite journal."""
+"""An append-only SQLite log. Every event is chained to the one before it.
 
-from dataclasses import dataclass, field
+State is never stored. It is replayed from the events by a pure rules object,
+so a copied journal answers the same questions years later. Rules provide
+apply(state, kind, data, at) and must not read files, clocks or networks.
+"""
 import json
 import os
-from pathlib import Path
 import sqlite3
-from typing import Callable, Mapping
+from contextlib import closing, contextmanager
 
-from .records import canonical, decode, digest, now, require, sha
+from .checks import pin
+from .records import Hold, canonical, decode, now, private, require, sha, syncdir
 
-
-def initial():
-    return dict(phase="empty", paused=True, rev=None, step=0, test=0, review=0,
-                intent=None, progress={})
+EMPTY = {"phase": "empty"}
 
 
-def action_id(state):
-    return digest([state["rev"], state["phase"], state["step"], state["receipt"]])
+@contextmanager
+def _intact():
+    """Report a broken file as a Hold. A busy one, or a full disk, is not broken."""
+    try:
+        yield
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorname", "").startswith(
+                ("SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_ERROR")):
+            raise Hold("Damaged journal file. Restore the original") from exc
+        raise
 
 
-@dataclass(frozen=True)
-class Workflow:
-    """The host declares legal edges. Guards validate evidence before consumption.
-
-    Hooks receive plain data only and must replay without external I/O.
-    """
-    edges: Mapping
-    manual: frozenset = frozenset({"adopt"})
-    reset: frozenset = frozenset({"adopt"})
-    increments: Mapping = field(default_factory=dict)
-    forget: Mapping = field(default_factory=dict)
-    validate: Callable | None = None
-    apply: Callable | None = None
-    check_intent: Callable | None = None
-    reconcile: Callable | None = None
-
-    def transition(self, state, kind, data):
-        s = dict(state)
-        require(isinstance(data, dict), "Event data must be a mapping")
-        if kind in ("pause", "resume"):
-            s["paused"] = kind == "pause"
-            return s
-        if kind == "intent":
-            require(not s["paused"] and s["intent"] is None
-                    and data.get("phase") == s["phase"]
-                    and any(p == s["phase"] and e not in self.manual for p, e in self.edges)
-                    and data.get("id") == action_id(s), "Stale or duplicate intent")
-            if self.check_intent:
-                self.check_intent(state, data)
-            s["intent"] = data
-            return s
-        if kind == "retry":
-            # Compatibility with an explicitly reconciled attempt. Drivers never
-            # generate this event when an acknowledgement is missing.
-            require(s["intent"] and data.get("id") == s["intent"]["id"], "Wrong attempt")
-            require(self.reconcile is not None, "No retry policy")
-            self.reconcile(state, data)
-            s.update(intent=None, step=s["step"] + 1)
-            return s
-
-        edge = (s["phase"], kind)
-        require(edge in self.edges, f"Illegal transition {edge}")
-        if kind in self.manual:
-            require(not s["intent"], "An action is outstanding")
-        else:
-            require(not s["paused"] and s["intent"]
-                    and s["intent"]["phase"] == s["phase"], "No active intent")
-        if self.validate:
-            self.validate(state, kind, data)
-        if kind in self.reset:
-            s.update(rev=data["rev"], test=0, review=0, progress={})
-        s.update(phase=self.edges[edge], intent=None, step=s["step"] + 1)
-        s["progress"] = {**s["progress"], kind: data}
-        for old in self.forget.get(kind, ()):
-            s["progress"].pop(old, None)
-        for counter in self.increments.get(kind, ()):
-            s[counter] += 1
-        if self.apply:
-            self.apply(s, kind, data)
-        return s
+def _release_after(row):
+    """The release that the next event has to carry. Only an upgrade changes it."""
+    if row["kind"] != "upgrade":
+        return row["release"]
+    require(row["data"].get("source") == row["release"], "Upgrade from another release")
+    return pin(row["data"].get("target"))
 
 
-class Ledger:
-    """Keep state reconstructible. The last verified receipt fences stale writers."""
+class Journal:
+    """Open an existing journal. A missing or replaced file never starts a new one."""
 
-    def __init__(self, path, workflow, *, readonly=False):
-        self.workflow = workflow
-        self.path = Path(path).absolute()
-        require(self.path == self.path.resolve() and (not self.path.exists() or self.path.is_file()),
-                "Invalid journal path")
-        if readonly:
-            self.db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True,
-                                      isolation_level=None)
-        else:
-            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
-            self.db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-            self.db.execute("pragma synchronous=FULL")
-            self.db.execute("create table if not exists events("
-                            "seq integer primary key, raw blob not null, "
-                            "digest text not null unique)")
+    def __init__(self, path, rules, *, readonly=True):
+        self.path = private(path)
+        self.rules = rules
+        # Mode rw never creates a file. Readers use it too, so that SQLite can
+        # roll back a commit that a crash interrupted.
+        self.db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                                  timeout=30, isolation_level=None)
+        self.db.execute("pragma query_only=on" if readonly else "pragma synchronous=full")
+        try:
+            with _intact():
+                self.db.execute("select 1 from events limit 1")
+        except BaseException:
+            self.db.close()
+            raise
 
-    def close(self):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
         self.db.close()
 
-    def events(self):
-        prior = "0" * 64
-        for i, (seq, raw, checksum) in enumerate(
-            self.db.execute("select seq,raw,digest from events order by seq"), 1
-        ):
-            require(isinstance(raw, bytes) and sha(raw) == checksum, "Damaged event")
-            row = decode(raw)
-            require(isinstance(row, dict) and seq == i and row.get("seq") == seq
-                    and type(row.get("seq")) is int and row.get("parent") == prior
-                    and isinstance(row.get("kind"), str)
-                    and isinstance(row.get("data"), dict), "Broken event chain")
-            yield row, checksum
-            prior = checksum
-
-    def replay(self):
-        state = initial()
-        for row, checksum in self.events():
-            state = self.workflow.transition(state, row["kind"], row["data"])
-            state.update(seq=row["seq"], receipt=checksum)
+    @classmethod
+    def create(cls, path, rules, release, data):
+        """Write the first event. The file appears complete or not at all."""
+        pin(release)
+        require(not os.path.lexists(path), "This directory already has a journal")
+        staged = path.with_name(".new-" + path.name)
+        staged.unlink(missing_ok=True)
+        os.close(os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+        with closing(sqlite3.connect(staged, isolation_level=None)) as db:
+            db.execute("pragma synchronous=full")
+            db.execute("create table events(seq integer primary key, raw blob not null, "
+                       "digest text not null unique)")
+        with cls(staged, rules, readonly=False) as journal:
+            state = journal._append(dict(EMPTY), "open", data, release)
+        os.rename(staged, path)
+        syncdir(path.parent)
         return state
 
-    def record(self, kind, data, release, *, expected=None):
+    @staticmethod
+    def first(path):
+        """Read the opening event, which says what kind of job this is."""
+        with Journal(path, None) as journal:
+            row, _ = next(journal.events(), (None, None))
+        require(row and row["kind"] == "open", "Unknown journal")
+        return row["data"]
+
+    def _rows(self, last):
+        with _intact():
+            yield from self.db.execute(
+                "select seq,raw,digest from events where seq>? order by seq", (last,))
+
+    def events(self, after=None):
+        """Yield (event, receipt) in order, checking the chain and the pinned release.
+
+        after is a state that was replayed from this journal. Only what followed it
+        is read then, so that following a long journal stays cheap.
+        """
+        last, parent, release = 0, None, None
+        if after:
+            last, parent, release = after["seq"], after["receipt"], after["release"]
+            found = self.db.execute("select digest from events where seq=?", (last,)).fetchone()
+            require(found == (parent,), "The journal was replaced while it was in use")
+        for expected, (seq, raw, receipt) in enumerate(self._rows(last), last + 1):
+            require(type(raw) is bytes and sha(raw) == receipt, "Damaged event")
+            row = decode(raw)
+            require(type(row) is dict and seq == expected == row.get("seq")
+                    and row.get("parent") == parent and type(row.get("kind")) is str
+                    and type(row.get("data")) is dict, "Broken event chain")
+            require(type(row.get("release")) is str and row["release"] == (release or row["release"]),
+                    "Unrecorded release change")
+            release = _release_after(row)
+            yield row, receipt
+            parent = receipt
+
+    def walk(self, after=None):
+        """Yield (event, receipt, state after it)."""
+        state = after or dict(EMPTY)
+        for row, receipt in self.events(after):
+            state = self._next(state, row, receipt)
+            yield row, receipt, state
+
+    def replay(self, after=None):
+        state = after or dict(EMPTY)
+        for _, _, state in self.walk(after):
+            pass
+        require(state["phase"] != "empty", "Empty journal. Restore the original file")
+        return state
+
+    def _next(self, state, row, receipt):
+        after = self.rules.apply(state, row["kind"], row["data"], row["utc"])
+        return after | dict(seq=row["seq"], receipt=receipt, release=_release_after(row))
+
+    def _append(self, state, kind, data, release):
+        """Validate the exact bytes a later reader will see, then insert them."""
+        row = json.loads(canonical(dict(seq=state.get("seq", 0) + 1, utc=now(), kind=kind,
+                                        data=data, release=release, parent=state.get("receipt"))))
+        raw = canonical(row)
+        after = self._next(state, row, sha(raw))
+        self.db.execute("insert into events(seq,raw,digest) values(?,?,?)",
+                        (row["seq"], raw, sha(raw)))
+        return after
+
+    def record(self, state, kind, data):
+        """Append one event if nothing has happened since this state was replayed."""
         self.db.execute("begin immediate")
         try:
-            require(isinstance(kind, str), "Invalid event")
-            state = self.replay()
-            if expected is not None:
-                require(expected == state.get("receipt"), "Journal advanced")
-            # Validate the exact encoding that a future reader will see.
-            seq = state.get("seq", 0) + 1
-            raw = canonical(dict(seq=seq, utc=now(), kind=kind, data=data, release=release,
-                                 parent=state.get("receipt", "0" * 64)))
-            successor = self.workflow.transition(state, kind, json.loads(raw)["data"])
-            checksum = sha(raw)
-            self.db.execute("insert into events(seq,raw,digest) values(?,?,?)",
-                            (seq, raw, checksum))
+            head = self.db.execute("select seq,digest from events order by seq desc limit 1").fetchone()
+            require(head == (state["seq"], state["receipt"]),
+                    "The journal has moved on. Check status first")
+            state = self._append(state, kind, data, state["release"])
             self.db.execute("commit")
         except BaseException:
             self.db.execute("rollback")
             raise
-        successor.update(seq=seq, receipt=checksum)
-        return successor
+        return state
+
+    def check(self):
+        """Verify the database file as well as the events in it."""
+        with _intact():
+            found = self.db.execute("pragma integrity_check").fetchall()
+        require(found == [("ok",)], "Damaged journal file. Restore the original")
+        state = self.replay()
+        require(state == self.replay(), "The journal does not replay to one state")
+        return state
