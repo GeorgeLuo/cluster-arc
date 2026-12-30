@@ -57,6 +57,58 @@ Use `--jsonl` for one record per message. Ctrl-C leaves a foreground wait
 or viewer. `arc detach` exits the current client. A disconnected client
 does not own or cancel the request.
 
+## Steer or interrupt the current turn
+
+An ordinary `send` remains a separate inbox request. It runs when the member
+is ready for the next task. If the installed adapter supports active controls,
+you can also update a specific running task or ask it to stop. First read the
+`active` number from `arc status`. The examples below assume it is 17.
+
+~~~sh
+arc status
+arc steer --turn 17 --id correction-1 < correction.txt
+arc control correction-1
+~~~
+
+To interrupt that same task, use its original number. A changed number means
+the member has already moved on.
+
+~~~sh
+arc interrupt --turn 17 --id cancel-1
+arc control cancel-1
+arc read review-1 --json
+~~~
+
+Give each control an ID distinct from any task ID. An exact repeat returns
+the current receipt.
+Reusing the ID with different content, action or target fails. Reconnect with
+`control` to inspect an existing receipt. Controls cannot change the task's
+profile, target the transfer acknowledgment, or become later inbox requests.
+
+| Control status | Meaning |
+| --- | --- |
+| `queued` | Recorded for that exact turn |
+| `claimed` | The driver reserved the call. Delivery may be uncertain |
+| `accepted` | The native client acknowledged the request. Settlement is pending |
+| `uncertain` | The client response was lost or ambiguous. The claim stays consumed |
+| `delivered` | The adapter verified the additional input in the settled turn |
+| `interrupted` | Both an accepted interrupt and matching terminal evidence were verified |
+| `expired`, `rejected`, `completed_first` | The turn ended before pickup, the client refused the request, or normal completion won the interruption race |
+
+The control readback separates the initial `registration`, the response event
+(`response`, when present) and the current `receipt`. Only
+`acknowledged=true` confirms a positive client reply. A response digest can
+also record a rejection or lost reply. Only `verified_interrupt=true`
+confirms an interrupted terminal. If `status` shows `controls_unavailable`,
+the original task can still finish. Reconnect with the same ID to inspect
+an earlier submission. A new ID would authorize a separate action.
+
+For a confirmed interruption, `read` and `wait` on the original task return a
+JSON receipt and exit with code 4. There is no fabricated final message.
+Previously executed actions remain in effect. Inspect the evidence before
+deciding what to continue. The next authorized task uses the retained
+conversation. A steer or interrupt alone never starts another turn.
+
 ## Stop and recovery
 
 - `arc pause` closes admission. A reserved request may finish. `arc resume`
@@ -90,7 +142,33 @@ use `cluster_arc_team.single.Cluster`. The host supplies the following.
 | `submit(state, reference, body, profile)`, `known(reference)` | Authenticate, enforce idempotence in the existing inbox and return only a safe receipt. Reject conflicting reuse |
 | `watch()`, `next_request(state)` | Subscribe before reading the durable inbox and local journal. Block in `wait()` when idle. Return the next committed request binding or `None` |
 | `activate(state, emit)` | Check the reservation and resume only the original conversation. Verify challenge or input, identity, profile, unique native turn and final answer. Commit the original checkpoint before returning the join fields in `_finish` |
+| `authorize_control(state, action)` | Optional pair with `activate_controlled`. Check the authenticated operator and live owner. Raise on failure |
+| `activate_controlled(state, emit, port)` | For ordinary tasks, use the same activation and settlement checks as `activate` and service the turn's controls on its existing connection |
 | `inspect(state, events, verify=...)` | Return safe status. On verification, cross-check source receipts, presented inputs, approved command, real writer and native returns |
+
+Subscribe to the membership journal before the first `port.take(turn_digest)`.
+Check again on journal changes while waiting for client output. A nonempty
+result is a durable single-use claim. Send it only on the bound connection,
+with the native turn as a mandatory precondition. Resolve a definite response
+with `port.resolve(command["key"], accepted=True)` or `accepted=False`. Use
+`accepted=None` for a lost reply. Preserve the claim and fail closed if the
+identity or effect is uncertain. Call `port.unavailable()` if the adapter
+cannot subscribe before the first submission. Never infer delivery from queue admission or an interrupted terminal from an
+RPC acknowledgment alone.
+
+For a JSON-RPC client over a local pipe, `cluster_arc_team.channel` exposes
+`subscribe` and `TurnChannel`. The adapter supplies the journal watch, the
+existing reader, the native request ID allocator and the verified thread
+and turn. Set `can_send` only after primary intake and between tool calls.
+The channel uses a turn precondition for each operation, resolves one claim
+at a time and stops sending at the terminal. The adapter still verifies
+all native notifications and owns settlement.
+
+Verify the exact additional inputs against the retained history. On confirmed
+interruption, commit the interrupted checkpoint and return the usual join
+fields with `interrupt` (the accepted key) and `evidence` (a receipt digest)
+in place of `reply`. The `confirmed` flag attests to that checkpoint. A
+normal completion that wins the race still returns its verified final.
 
 The short control lock covers each reservation. The original writer fence
 covers the driver's entire lifetime. Only a reserved effect may reach the

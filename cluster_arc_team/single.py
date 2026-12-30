@@ -7,13 +7,14 @@ answers and operator controls. Only an admitted driver may call the site.
 from contextlib import closing, contextmanager
 import os
 from pathlib import Path
-import stat
 
 from cluster_arc.journal import Ledger
 from cluster_arc.plan import fields, name, text
 from cluster_arc.records import digest, exclusive, Hold, Pending, require, syncdir
 from .messages import Message, Snapshot, visible_text
 from .receipts import pin
+from .active import (ActiveTurn, CONTROL_EVENTS, DirectControls, _private,
+                     change_control, settled_controls)
 
 
 def _count(value):
@@ -84,13 +85,15 @@ def _admit(s, d):
     return s | dict(active=d | dict(number=s["cut"]["number"] + 1, progress=0))
 
 
-def _finish(s, d):
+def _finish(s, d, *, interrupted=False):
+    terminal = ("interrupt", "evidence") if interrupted else ("reply",)
     fields(d, ("id", "identity", "source", "profile", "turn", "number", "parent", "through",
-               "input", "opening", "chain", "custody", "reply", "confirmed"))
+               "input", "opening", "chain", "custody", "confirmed", *terminal))
     _pins(d, "turn", "chain", "custody", "opening")
     _count(d["number"])
     _count(d["through"])
-    text(d["reply"], 1 << 20)
+    if not interrupted:
+        text(d["reply"], 1 << 20)
     a = s["active"]
     require(d["confirmed"] is True and d["parent"] == s["cut"]["chain"] and
             d["chain"] != d["parent"] and d["custody"] != s["cut"]["custody"] and
@@ -98,8 +101,15 @@ def _finish(s, d):
             all(d[k] == a[k] for k in ("id", "number", "input", "through", "profile")) and
             d["turn"] not in s["turns"], "Mismatched or repeated return")
     cut = {k: d[k] for k in s["cut"]}
-    return s | dict(active=None, proved=True, cut=cut, turns=s["turns"] + [d["turn"]],
-                    answers={**s["answers"], a["reference"]: d["number"]})
+    result = s | dict(active=None, proved=True, cut=cut, turns=s["turns"] + [d["turn"]],
+                      answers={**s["answers"], a["reference"]: d["number"]})
+    if interrupted:
+        _pins(d, "interrupt", "evidence")
+        require(not a["proof"] and a.get("interrupt") == d["interrupt"] and
+                s["controls"][d["interrupt"]]["status"] == "accepted", "No accepted interrupt")
+    if a.get("controls"):
+        result["controls"] = settled_controls(s, d["turn"], interrupted)
+    return result
 
 
 class Rules:
@@ -126,10 +136,12 @@ class Rules:
             return s | dict(phase="running", owner=d["owner"], paused=False)
         if kind == "reserve":
             return _admit(s, d)
-        if kind in ("progress", "return"):
+        if kind in CONTROL_EVENTS:
+            return change_control(s, kind, d)
+        if kind in ("progress", "return", "interrupted"):
             require(phase in ("running", "draining") and s["active"], "No pending return")
-            if kind == "return":
-                return _finish(s, d)
+            if kind != "progress":
+                return _finish(s, d, interrupted=kind == "interrupted")
             fields(d, ("id", "step", "text"))
             a = s["active"]
             text(d["text"], 1 << 20)
@@ -166,18 +178,12 @@ def summary(s):
                 predecessor=plan["previous"] + 1, acknowledged=s["proved"],
                 proof_turn=s["answers"].get(digest("takeover")), held_at=s.get("held_at"),
                 committed=cut and cut["number"], through=cut and cut["through"],
-                active=s["active"] and s["active"]["number"], returns=len(s["answers"]))
+                active=s["active"] and s["active"]["number"],
+                controls_unavailable=bool(s["active"] and s["active"].get("unavailable")),
+                returns=len(s["answers"]))
 
 
-def _private(path, directory=False):
-    entry = path.lstat()
-    kind = stat.S_ISDIR(entry.st_mode) if directory else (
-        stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1)
-    require(kind and path.resolve(strict=True) == path and entry.st_uid == os.geteuid()
-            and not entry.st_mode & 0o7077, "Unsafe transfer store")
-
-
-class Cluster:
+class Cluster(DirectControls):
     """A single site-selected store, member and immutable release.
 
     The site holds the *original* exclusive writer fence during admission
@@ -283,6 +289,7 @@ class Cluster:
             s, _ = self._snapshot()
             require(s["phase"] == "running" and s["proved"] and not s["paused"]
                     and profile in s["plan"]["profiles"], "Admission closed or unknown profile")
+            require(digest(reference) not in s.get("controls", {}), "ID already used for a control")
             return self.host.submit(s, reference, body, profile)
 
     def _emit(self, key, content):
@@ -311,12 +318,20 @@ class Cluster:
                     return "idle"
             key = ticket(s)
             reserved = self._record(s, "reserve", id=key, proof=not s["proved"], **job)
-        result = self.host.activate(reserved, lambda content: self._emit(key, content))
+
+        def emit(content):
+            self._emit(key, content)
+
+        activate = getattr(self.host, "activate_controlled", None)
+        if activate and not reserved["active"]["proof"]:
+            result = activate(reserved, emit, ActiveTurn(self, reserved))
+        else:
+            result = self.host.activate(reserved, emit)
         with self._lock():
             current, _ = self._snapshot()
             require(current["owner"] == owner and current["active"] and
                     current["active"]["id"] == key, "Changed reservation")
-            self._record(current, "return", **result)
+            self._record(current, "interrupted" if "interrupt" in result else "return", **result)
         return "completed"
 
     def serve(self, grant):
@@ -355,7 +370,10 @@ class Cluster:
             require(reference == "takeover" or self.host.known(reference), "Unknown request")
             raise Pending("No committed answer")
         row, receipt = next((e, h) for e, h in events
-                            if e["kind"] == "return" and e["data"]["number"] == number)
+                            if e["kind"] in ("return", "interrupted") and e["data"]["number"] == number)
+        if row["kind"] == "interrupted":
+            return dict(turn=number, receipt=receipt, terminal="interrupted",
+                        native_completed=False, evidence=row["data"]["evidence"])
         return dict(turn=number, receipt=receipt, text=visible_text(row["data"]["reply"]))
 
     def wait(self, reference):

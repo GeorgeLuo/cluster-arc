@@ -22,6 +22,11 @@ def _private(path, kind):
     require(kind(info.st_mode) and path.resolve() == path and info.st_uid == os.geteuid()
             and not info.st_mode & 0o077 and (path.is_dir() or info.st_nlink == 1),
             "Unsafe switch state")
+    return info.st_dev, info.st_ino
+
+
+def _review(plan):
+    return digest(["build-selection-v1", plan])
 
 
 class Builds:
@@ -54,6 +59,12 @@ class Builds:
                     and body["generation"] == index, "Broken build history")
             _pin(body["checkpoint"])
             _pin(body["head"])
+            if "review" in body or "evidence" in body:
+                require(set(body) == {"source", "target", "generation", "parent", "checkpoint",
+                                      "head", "review", "evidence", "utc"}, "Incomplete selection review")
+                _pin(body.get("evidence"))
+                plan = {k: v for k, v in body.items() if k not in ("review", "utc")}
+                require(body.get("review") == _review(plan), "Broken selection review")
             build, parent = _pin(body["target"]), rec["receipt"]
         return dict(build=build, generation=index, receipt=parent)
 
@@ -67,25 +78,59 @@ class Builds:
 
     def select(self, source, target, head, generation, *, apply=False):
         """Fence a bounce or a change. One durable record selects the build."""
+        return self._select(source, target, head, generation, apply, None, None)
+
+    def reviewed(self, source, target, head, generation, *, evidence, expect=None):
+        """Bind a selection to a site readback and the exact prior preview.
+
+        evidence() runs under the driver lease. It must return a stable digest
+        or refuse the selection. A rollback requires another checked preview.
+        """
+        require(callable(evidence), "A verified evidence reader is required")
+        if expect is not None:
+            _pin(expect)
+        return self._select(source, target, head, generation, expect is not None, evidence, expect)
+
+    def _select(self, source, target, head, generation, apply, evidence, expect):
         for key in (source, target, head):
             _pin(key)
         require(type(generation) is int and generation >= 0 and type(apply) is bool,
                 "Invalid switch request")
-        _private(self.lease, stat.S_ISREG)
+        lease = _private(self.lease, stat.S_ISREG)
+        directory = _private(self.root, stat.S_ISDIR)
+
+        def unchanged():
+            return (_private(self.lease, stat.S_ISREG) == lease
+                    and _private(self.root, stat.S_ISDIR) == directory)
+
         with exclusive(self.lease):
+            require(unchanged(), "Changed driver lease or selection directory")
             before = self.current()
             require(before["generation"] == generation and before["build"] == source,
                     "Stale build selection")
+            if evidence is not None:
+                first = _pin(evidence())
             seal = self._check(source, head)
             require(self._check(target, head) == seal and self._check(source, head) == seal
-                    and self.current() == before, "Incompatible or changing checkpoint")
+                    and unchanged() and self.current() == before, "Incompatible or changing checkpoint")
             plan = dict(source=source, target=target, head=head, checkpoint=seal,
                         parent=before["receipt"], generation=generation + 1)
+            if evidence is not None:
+                require(_pin(evidence()) == first and unchanged() and self.current() == before,
+                        "Evidence changed during selection")
+                plan["evidence"] = first
+                plan["review"] = _review(plan)
+                if apply:
+                    require(expect == plan["review"], "Selection differs from reviewed preview")
             if not apply:
                 return dict(checked=plan, applied=False)
             body = dict(plan, utc=now())
             record = dict(selection=body, receipt=digest(body))
             put(self.root / f"{generation + 1:012}.json", record, create_only=True)
+            if evidence is not None:
+                require(unchanged() and self.current() == dict(build=target, generation=generation + 1,
+                                                               receipt=record["receipt"]),
+                        "Unconfirmed selection. Inspect before any further action")
             return dict(record, applied=True)
 
 

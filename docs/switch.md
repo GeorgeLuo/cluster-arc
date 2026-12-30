@@ -72,3 +72,26 @@ compares both views, and rechecks the source. One write-once record selects
 the build. The probe must never launch work. The selector cannot make an
 unsafe adapter safe or detect deletion of the last record without an external
 receipt. Keep the printed receipt and protect the directory like the journal.
+
+### Bind a selection to a reviewed preview
+
+For a protected command, call `Builds.reviewed` from a fixed adapter that
+owns its package list and evidence reader. Give the adapter the expected
+source, target, pause receipt and generation. Keep the operator's approval
+separate from the readback.
+
+```python
+plan = builds.reviewed(source, target, head, generation, evidence=readback)
+token = plan["checked"]["review"]
+# After independent review, supply the previously approved token.
+result = builds.reviewed(source, target, head, generation, evidence=readback, expect=token)
+```
+
+`readback()` runs under the driver lease before and after the probes. It
+must verify any additional evidence required by the site, return its stable
+digest and raise `Hold` on uncertainty. The preview binds that digest to
+both builds, the previous selection, generation, pause and checkpoint.
+The new selection records the evidence and review digests. A lost reply
+requires a read of `current()` and comparison with the saved selection
+history. For rollback, preview the reverse direction at the current
+settled boundary and obtain separate approval. A digest confers no access.

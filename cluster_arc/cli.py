@@ -5,16 +5,21 @@ from pathlib import Path
 import sqlite3
 import sys
 
+from . import deployment
 from .plan import example
 from .records import Hold, Pending, canonical, load, read
 from .runtime import initialize, open_run
-from cluster_arc_team import ask, duplicate, retry, single_cli
+from cluster_arc_team import ask, duplicate, retry, roster_cli, single_cli
 
 
 def parse(args):
     parser = argparse.ArgumentParser(description=__doc__)
     choices = parser.add_subparsers(dest="op", required=True)
     choices.add_parser("example", help="print a sample plan")
+    deployment.options(choices.add_parser("deploy", allow_abbrev=False,
+                                          help="review and exchange a sealed installation"))
+    roster_cli.options(choices.add_parser("team", allow_abbrev=False,
+                                         help="address a retained member on the existing team"))
     single_cli.options(choices.add_parser("single", allow_abbrev=False,
                                           help="transfer and operate one retained member"))
     duplicate.options(choices.add_parser("duplicate", allow_abbrev=False,
@@ -70,6 +75,8 @@ def parse(args):
 
 def run(args):
     op = args.op
+    if op == "deploy":
+        return deployment.command(args)
     if op in ("duplicate", "recover", "retry", "finish-inquiry"):
         return duplicate.command(args)
     if op == "example":
@@ -105,6 +112,8 @@ def main(argv=None):
     os.umask(0o077)
     try:
         args = parse(argv)
+        if args.op == "team":
+            return roster_cli.command(args)
         if args.op == "single":
             return single_cli.command(args)
         if args.op == "ask":

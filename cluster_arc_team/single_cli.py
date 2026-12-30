@@ -34,6 +34,12 @@ def options(parser, *, fixed=False):
     send.add_argument("--id", help="stable inbox reference, generated if omitted")
     send.add_argument("--profile", help="site-defined profile for this request")
     send.add_argument("--no-wait", action="store_true")
+    for op, desc in (("steer", "add stdin to a specific active turn"),
+                     ("interrupt", "request interruption of a specific active turn")):
+        control = add(op, desc)
+        control.add_argument("--turn", required=True, type=int, help="active number from status")
+        control.add_argument("--id", required=True, help="unique control ID for readback")
+    add("control", "inspect a steer or interrupt receipt").add_argument("reference")
     for op, desc in (("read", "read a committed answer"), ("wait", "reconnect to the same request")):
         reader = add(op, desc)
         reader.add_argument("reference", help="request ID or takeover")
@@ -82,6 +88,11 @@ def command(args, host=None):
             return messages.display(cluster.messages, args)
         elif op == "detach":
             return 0
+        elif op in ("steer", "interrupt"):
+            data = sys.stdin.buffer.read(host.input_limit + 1) if op == "steer" else None
+            result = cluster.direct(op, args.turn, args.id, data)
+        elif op == "control":
+            result = cluster.control_status(args.reference)
         elif op in ("send", "wait", "read"):
             if op == "send":
                 key = args.id if args.id is not None else "task-" + secrets.token_hex(12)
@@ -97,6 +108,9 @@ def command(args, host=None):
             else:
                 key = args.reference
             result = cluster.answer(key) if op == "read" else cluster.wait(key)
+            if result.get("terminal") == "interrupted":
+                _print(result)
+                return 4
             if not getattr(args, "json", False):
                 print(result["text"], flush=True)
                 return 0

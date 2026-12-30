@@ -2,7 +2,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from cluster_arc.records import Hold, Pending, digest, exclusive
+from cluster_arc.records import Hold, Pending, digest, exclusive, load, put
 from cluster_arc.switch import Builds
 
 
@@ -23,6 +23,73 @@ class Switching(unittest.TestCase):
 
     def change(self, apply=True):
         return self.builds.select(self.first, self.second, self.head, 0, apply=apply)
+
+    def review(self, evidence, expect=None, reverse=False):
+        pair = (self.second, self.first) if reverse else (self.first, self.second)
+        return self.builds.reviewed(*pair, self.head, int(reverse), evidence=evidence, expect=expect)
+
+    def test_review_and_separate_rollback(self):
+        def witness():
+            with self.assertRaises(Pending), exclusive(self.lease):
+                self.fail("Evidence was collected outside the lease")
+            return digest("readback")
+
+        token = self.review(witness)["checked"]["review"]
+        self.assertFalse(list(self.log.iterdir()))
+        result = self.review(witness, token)
+        self.assertEqual(result["selection"]["evidence"], digest("readback"))
+        self.assertEqual(result["receipt"], self.builds.current()["receipt"])
+        self.assertRaises(Hold, self.review, witness, token)
+        self.assertRaises(Hold, self.review, witness, token, True)
+        reverse = self.review(witness, reverse=True)["checked"]["review"]
+        restored = self.review(witness, reverse, True)
+        self.assertEqual(restored["selection"]["parent"], result["receipt"])
+        self.assertEqual(self.builds.current()["build"], self.first)
+        self.assertRaises(Hold, self.review, witness, reverse, True)
+
+    def test_stale_review_after_evidence_or_checkpoint_change(self):
+        token = self.review(lambda: digest("before"))["checked"]["review"]
+        self.assertRaises(Hold, self.review, lambda: digest("after"), token)
+        for view in self.views.values():
+            view["work"] = digest("after")
+        self.assertRaises(Hold, self.review, lambda: digest("before"), token)
+        self.assertFalse(list(self.log.iterdir()))
+
+    def test_changed_or_missing_evidence(self):
+        token = self.review(lambda: digest("first"))["checked"]["review"]
+        for values in ((digest("first"), digest("second")), ("0" * 64,), (None,)):
+            self.assertRaises(Hold, self.review, iter(values).__next__, token)
+        self.assertFalse(list(self.log.iterdir()))
+
+    def test_replaced_lock_or_selection_directory_during_review(self):
+        for path in (self.lease, self.log):
+            token = self.review(lambda: digest("same"))["checked"]["review"]
+            calls = iter((False, True))
+
+            def changed():
+                if next(calls):
+                    path.rename(path.with_suffix(".old"))
+                    if path == self.lease:
+                        path.touch(mode=0o600)
+                    else:
+                        path.mkdir(mode=0o700)
+                return digest("same")
+
+            self.assertRaises(Hold, self.review, changed, token)
+            self.assertFalse(list(self.log.iterdir()))
+
+    def test_replay_rejects_mismatched_review_even_with_recomputed_outer_hash(self):
+        def evidence():
+            return digest("evidence")
+
+        token = self.review(evidence)["checked"]["review"]
+        self.review(evidence, token)
+        path, = self.log.iterdir()
+        original = load(path)["selection"]
+        for field in ("review", "evidence", "checkpoint"):
+            edited = original | {field: digest("other")}
+            put(path, {"selection": edited, "receipt": digest(edited)}, change=True)
+            self.assertRaises(Hold, self.builds.current)
 
     def test_preview_commit_rollback_and_bounce(self):
         self.assertFalse(self.change(False)["applied"])

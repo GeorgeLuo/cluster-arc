@@ -317,3 +317,200 @@ class Single(unittest.TestCase):
         self.run_until_stop()
         self.assertEqual(len(self.host.calls), 1)
         self.assertTrue(self.host.calls[0]["proof"])
+
+    def _live(self, handle):
+        def controlled(state, emit, port):
+            answer = self.host.activate(state, emit)
+            return handle(port, answer)
+        self.host.activate_controlled = controlled
+        self.host.authorize_control = lambda *_: None
+        self.run_until_stop(lambda: self.team.submit("one", b"work", "standard"))
+
+    def test_unavailable_watch_is_explicit_and_preserves_the_original_answer(self):
+        def handle(port, answer):
+            self.team.direct("steer", 7, "prior", b"message")
+            port.unavailable()
+            self.assertTrue(self.team.inspect()["controls_unavailable"])
+            self.assertRaises(Hold, self.team.direct, "interrupt", 7, "offline")
+            return answer
+        self._live(handle)
+        self.assertEqual(self.team.control_status("prior")["status"], "expired")
+        self.assertEqual(self.team.answer("one")["turn"], 7)
+
+    def test_rejected_interrupt_does_not_permanently_close_the_turn(self):
+        def handle(port, answer):
+            self.team.direct("interrupt", 7, "unsupported")
+            port.resolve(port.take(answer["turn"])["key"], accepted=False)
+            self.team.direct("steer", 7, "possible", b"note")
+            port.resolve(port.take(answer["turn"])["key"], accepted=True)
+            return answer
+        self._live(handle)
+        self.assertEqual(self.team.control_status("unsupported")["status"], "rejected")
+        self.assertFalse(self.team.control_status("unsupported")["acknowledged"])
+        self.assertEqual(self.team.control_status("possible")["status"], "delivered")
+
+    def test_task_and_control_ids_are_distinct(self):
+        def handle(port, answer):
+            if answer["number"] == 8:
+                return answer
+            self.team.submit("two", b"second", "standard")
+            for key in ("one", "two", "takeover"):
+                self.assertRaises(Hold, self.team.direct, "steer", 7, key, b"note")
+            item = self.team.direct("steer", 7, "additional", b"note")
+            self.assertEqual(item["registration"], item["receipt"])
+            self.assertIsNone(item["response"])
+            self.assertRaises(Hold, self.team.submit, "additional", b"note", "standard")
+            port.resolve(port.take(answer["turn"])["key"], accepted=True)
+            return answer
+        self._live(handle)
+        item = self.team.control_status("additional")
+        self.assertEqual(item["status"], "delivered")
+        self.assertEqual(len({item["registration"], item["response"], item["receipt"]}), 3)
+
+    def test_lost_ack_never_requeues_the_command(self):
+        def handle(port, answer):
+            self.team.direct("steer", 7, "unknown", b"note")
+            port.resolve(port.take(answer["turn"])["key"], accepted=None)
+            self.assertIsNone(port.take(answer["turn"]))
+            return answer
+        self._live(handle)
+        item = self.team.control_status("unknown")
+        self.assertIsNone(item["acknowledged"])
+        self.assertEqual(item["status"], "uncertain")
+        self.assertTrue(self.team.direct("steer", 7, "unknown", b"note")["duplicate"])
+
+    def test_acknowledged_steer_then_interrupt_keeps_next_request(self):
+        def handle(port, answer):
+            if answer["number"] == 8:
+                self.assertIsNone(port.take(answer["turn"]))
+                return answer
+            turn = self.team.inspect()["active"]
+            self.assertEqual(turn, 7)
+            self.assertRaises(Hold, self.team.direct, "interrupt", turn-1, "stale")
+            args = ("steer", "--turn", "7", "--id", "first")
+            first = self.cli(*args, data=b"private addition")
+            self.assertEqual(json.loads(first[1])["status"], "queued")
+            again = self.cli(*args, data=b"private addition")
+            self.assertTrue(json.loads(again[1])["duplicate"])
+            self.assertEqual(self.cli(*args, data=b"changed")[0], 2)
+            self.assertEqual(self.cli("interrupt", "--turn", "7", "--id", "stop")[0], 0)
+            self.assertRaises(Hold, self.team.direct, "steer", turn, "late", b"input")
+            first = port.take(answer["turn"])
+            self.assertEqual(first["body"], "private addition")
+            self.assertRaises(Hold, port.take, answer["turn"])
+            self.assertRaises(Hold, port.resolve, digest("stop"), accepted=True)
+            port.resolve(first["key"], accepted=True)
+            self.assertEqual(self.team.control_status("first")["status"], "accepted")
+            second = port.take(answer["turn"])
+            self.assertEqual(second["action"], "interrupt")
+            port.resolve(second["key"], accepted=True)
+            self.team.submit("two", b"continue", "standard")
+            del answer["reply"]
+            return answer | dict(interrupt=second["key"], evidence=digest("terminal"))
+        self._live(handle)
+        self.assertEqual(self.team.control_status("first")["status"], "delivered")
+        self.assertEqual(json.loads(self.cli("control", "stop")[1])["status"], "interrupted")
+        self.assertTrue(self.team.direct("interrupt", 7, "stop")["duplicate"])
+        for op in ("read", "wait"):
+            code, data, err = self.cli(op, "one")
+            self.assertEqual(code, 4)
+            self.assertFalse(json.loads(data)["native_completed"])
+            self.assertNotIn("text", json.loads(data))
+        self.assertEqual(self.team.wait("two")["text"], "Reply 8")
+        self.assertEqual(len(self.host.calls), 3)
+        self.assertNotIn("private addition", self.cli("messages", "--jsonl")[1])
+        self.assertFalse(any(m.turn == 7 and m.phase == "final" for m in self.team.messages().messages))
+
+    def test_end_wins_and_late_controls_do_not_cross_turns(self):
+        def handle(port, answer):
+            self.team.direct("steer", 7, "refused", b"update")
+            key = port.take(answer["turn"])["key"]
+            port.resolve(key, accepted=False)
+            self.team.direct("interrupt", 7, "raced")
+            return answer
+        self._live(handle)
+        self.assertEqual(self.team.control_status("refused")["status"], "rejected")
+        self.assertEqual(self.team.control_status("raced")["status"], "expired")
+        self.assertRaises(Hold, self.team.direct, "interrupt", 7, "late")
+        self.assertEqual(self.team.wait("one")["text"], "Reply 7")
+
+    def test_completed_despite_interrupt_ack_is_not_aborted(self):
+        def handle(port, answer):
+            self.team.direct("interrupt", 7, "raced")
+            port.resolve(port.take(answer["turn"])["key"], accepted=True)
+            return answer
+        self._live(handle)
+        self.assertEqual(self.team.control_status("raced")["status"], "completed_first")
+        self.assertEqual(self.team.wait("one")["text"], "Reply 7")
+
+    def test_uncertain_active_command_holds_without_resubmission(self):
+        def handle(port, answer):
+            self.team.direct("interrupt", 7, "lost")
+            port.take(answer["turn"])
+            return answer
+        self.assertRaises(Hold, self._live, handle)
+        self.assertEqual(self.team.inspect()["phase"], "held")
+        self.assertEqual(self.team.control_status("lost")["status"], "claimed")
+        self.assertTrue(self.team.direct("interrupt", 7, "lost")["duplicate"])
+        self.assertEqual(len(self.host.calls), 2)
+
+    def test_false_interrupt_unsupported_site_and_tampered_steer(self):
+        def handle(port, answer):
+            for body in (b"", b" ", b"bad\0", b"x"*2049, b"\xff"):
+                self.assertEqual(self.cli("steer", "--id", "bad", "--turn", "7", data=body)[0], 2)
+            with patch.object(self.host, "activate_controlled", None):
+                self.assertRaises(Hold, self.team.direct, "interrupt", 7, "old")
+            self.team.direct("steer", 7, "change", b"original")
+            next(self.host.store.glob("steer-*")).unlink()
+            self.assertRaises(FileNotFoundError, port.take, answer["turn"])
+            del answer["reply"]
+            return answer | dict(interrupt=digest("change"), evidence=digest("untrue"))
+        self.assertRaises(Hold, self._live, handle)
+        self.assertEqual(self.team.inspect()["held_at"], "turn")
+
+    def test_no_active_control_while_acknowledging(self):
+        def check():
+            self.assertRaises(Hold, self.team.direct, "interrupt", 6, "protected")
+        self.host.authorize_control = lambda *_: self.fail("must not authorize")
+        self.host.activate_controlled = lambda *_: self.fail("not for proof")
+        self.host.during = check
+        self.run_until_stop()
+
+    def test_control_never_moves_to_the_next_native_turn(self):
+        def handle(port, answer):
+            turn = answer["number"]
+            if turn == 7:
+                self.team.direct("steer", turn, "earlier", b"update")
+                self.team.submit("two", b"next", "standard")
+                self.assertIsNone(self.team.inspect()["held_at"])
+            else:
+                self.assertEqual(turn, 8)
+                self.assertRaises(Hold, self.team.direct, "interrupt", 7, "arrived-late")
+                self.assertRaises(Hold, self.team.direct, "steer", 8, "earlier", b"update")
+                self.assertIsNone(port.take(answer["turn"]))
+            return answer
+        self._live(handle)
+        self.assertEqual(self.team.control_status("earlier")["status"], "expired")
+        self.assertEqual(self.team.answer("two")["turn"], 8)
+
+    def test_control_preserves_admission_fence_and_scope(self):
+        def handle(port, answer):
+            self.team.control("pause")
+            self.assertRaises(Hold, self.team.direct, "steer", 7, "bad", b"paused")
+            self.team.control("resume")
+            with patch.object(self.host, "authorize_control", side_effect=Hold("offline")):
+                self.assertRaises(Hold, self.team.direct, "interrupt", 7, "refused")
+            self.assertRaises(Hold, self.team.control_status, "refused")
+            self.team.direct("steer", 7, "first", b"input")
+            self.team.direct("steer", 7, "second", b"other")
+            key = port.take(answer["turn"])["key"]
+            self.assertEqual(key, digest("first"))
+            port.resolve(key, accepted=True)
+            self.assertRaises(Hold, port.take, digest("other-turn"))
+            key = port.take(answer["turn"])["key"]
+            self.assertEqual(key, digest("second"))
+            port.resolve(key, accepted=True)
+            return answer
+        self._live(handle)
+        self.assertEqual(self.team.control_status("first")["status"], "delivered")
+        self.assertEqual(self.team.control_status("second")["status"], "delivered")

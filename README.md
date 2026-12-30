@@ -32,6 +32,10 @@ without restarting the team.
 committed checkpoint. Keep the existing inbox, verify one acknowledgment
 and accept new tasks on demand.
 
+[Address a retained colleague](docs/retained-members.md) through the existing
+team. Follow each request separately, and resume a proven refusal without
+sending the task again.
+
 ## Try it from the checkout
 
 ~~~sh
@@ -239,3 +243,7 @@ for operator intervention. Run tests with `python3 -m unittest discover -s tests
 For an adapter that runs as a service, [check and select the build](docs/switch.md)
 at a paused checkpoint. The same command can select an existing build again or
 return to a previous one without rewinding work.
+
+For a package that also changes the installed controller or its bindings,
+[review and preview the deployment](docs/deployment.md) against an exact
+checkpoint. Verify the result before allowing the controller to continue.
