@@ -78,7 +78,7 @@ def shown():
             if sample["kind"] == "team":
                 job.effort("writer", "high")
                 job.pause()
-                job.swap("writer", {"model": "other"}, resume=True)
+                job.swap("writer", {"model": "other"}, history=True)
             role = sorted(job.rules.members(job.state()))[0]
             job.ask(role, b"Question?")
             job.steer(role, b"Clarification.")

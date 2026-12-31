@@ -28,22 +28,29 @@ The methods match the commands: `run`, `start`, `pause`, `drain`, `resume`, `not
 views are in `cluster_arc.views`. `duplicate(source, target, goal, carry=…)` starts the
 next team.
 
-For a team, `job.effort("writer", "high")` changes just that idle worker.
-`job.effort("writer", None)` restores its base setting. Both return the new
-state and record a `configure` event with the role and effort. Use
-`Job(root, expect=receipt)` for a change based on a specific journal head.
-See [worker efforts](teams.md#set-a-workers-effort).
+Every change returns the new state. To base one on what you have seen, open the job with
+`Job(root, expect=receipt)`. It is refused if something else has happened since.
 
-After draining, `Job(root, expect=receipt).swap("writer", profile, resume=True)`
-[replaces the seat](members.md#replace-a-seat) and returns the paused state.
-`resume=False` is the default. `include_inputs=True` separately authorizes
-private operator inputs in a requested handoff. Use `job.resume()` to reopen
-admission.
+```python
+# change.py
+from cluster_arc import Job
 
-For [immediate steering](teams.md#wake-a-waiting-lead), use
-`job.steer("lead", b"Check the second verse.", key="verse-check")`. Leave
-`turn` unset to reach a waiting lead. Check `views.notes(job, key="verse-check")`
-for actual intake. Use `job.note` for the ordinary passive behavior.
+seen = Job("office").pause()
+job = Job("office", expect=seen["receipt"])
+job.swap("reviewer", {"model": "example-new"}, history=True, include_inputs=True)
+job.resume()
+key, _ = job.ask("reviewer", b"What did I ask before?")
+job.run()
+print(job.answer(key))
+```
+
+```sh
+python3 change.py
+```
+
+`steer(role, body, key=…)` [reaches a lead that waits](teams.md#steer-a-lead-that-waits), and
+`views.notes(job, key=…)` says how far it has got. Pass a `key` of your own if you may have to
+repeat the call. `effort(role, None)` goes back to the effort in the worker's profile.
 
 Two exceptions matter. `Hold` means that a person or evidence is needed. `Pending` means
 that nothing is wrong and somebody else is busy, or an answer has not arrived. `answer`

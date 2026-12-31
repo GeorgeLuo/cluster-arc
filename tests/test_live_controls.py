@@ -51,7 +51,7 @@ class LiveControls(JobTest):
 
         job.wait = wait
         job.run()
-        self.assertEqual(evidence[0]["state"], "queued")
+        self.assertEqual((evidence[0]["state"], evidence[0]["steer"]), ("waiting", True))
         self.assertNotIn("read", evidence[0]["receipts"])
         if end != "done":
             self.assertEqual(evidence[1]["state"], "requested")

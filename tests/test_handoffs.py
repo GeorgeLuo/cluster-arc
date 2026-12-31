@@ -9,6 +9,7 @@ import threading
 from unittest import mock
 
 from cluster_arc import Done, Hold, cli, messages, packets, views
+from cluster_arc.records import Objects
 from support import DESK, TEAM, JobTest, done, plan
 
 
@@ -83,29 +84,40 @@ class TeamMessages(JobTest):
         for snippet in ("Hidden policy", "Private", "Fake.", "Working directory", str(job.root)):
             self.assertNotIn(snippet, str(rows))
 
-    def test_no_packet_dump_on_an_unknown_format(self):
+    def test_a_task_of_an_earlier_version_is_shown_or_unknown(self):
+        """Earlier evidence has the task only inside its packet. With other wording it cannot be cut out."""
         def assign(turn):
             return Done("lead", turn.profile, "My plan.", choice="assign",
                         tasks={"ann": "Only in the old task slot."})
         job = self.job(TEAM, {("lead", 1): assign})
         job.run()
-        with mock.patch.object(packets, "worker_request", return_value=("new\0format", [])):
-            row, = lines(show(job, "--json", "--handoffs", "--role", "ann"))[:1]
-        self.assertEqual((row["recipient"], row["text"]), ("ann", "[assignment text unavailable]"))
+        load = Objects.load
 
-    def test_no_advance_past_an_unverified_request(self):
+        def earlier(objects, key):
+            value = load(objects, key)
+            return {k: v for k, v in value.items() if k != "tasks"} if type(value) is dict else value
+
+        first = lambda: lines(show(job, "--json", "--handoffs", "--role", "ann"))[0]
+        with mock.patch.object(Objects, "load", earlier):
+            self.assertEqual((first()["recipient"], first()["text"]), ("ann", "Only in the old task slot."))
+            with mock.patch.object(packets, "worker_request", return_value=("new\0format", [])):
+                self.assertEqual((first()["recipient"], first()["text"]), ("ann", "[assignment text unavailable]"))
+        with mock.patch.object(packets, "worker_request", side_effect=AssertionError):
+            self.assertEqual(first()["text"], "Only in the old task slot.")
+
+    def test_no_advance_past_changed_evidence(self):
         job = self.job(TEAM)
         job.run()
         source = messages.JobMessages(job, handoffs=True)
         event, = [e for e in self.events(job, "settle") if "tasks" in e["data"]]
-        request = job.objects.root / event["data"]["tasks"]["writer"]["request"]
-        saved = request.read_bytes()
-        request.unlink()
-        request.write_bytes(b"not the assignment")
+        evidence = job.objects.root / event["data"]["evidence"]
+        saved = evidence.read_bytes()
+        evidence.unlink()
+        evidence.write_bytes(b"not the assignment")
         with self.assertRaises(Hold):
             source()
         self.assertEqual(source.state["seq"], event["seq"] - 1)
-        request.write_bytes(saved)
+        evidence.write_bytes(saved)
         self.assertEqual(len(links(lines(formatted(source, "--json")))), 4)
 
     def test_inline_intro_and_multiple_tasks(self):

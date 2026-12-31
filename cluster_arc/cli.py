@@ -31,9 +31,10 @@ steer
   note JOB ROLE           tell a role something, even while it works
   steer JOB ROLE          the same, but a lead that waits for workers gets a turn now
   notes JOB               show notes             clear JOB NOTE REASON
-  configure JOB PLAN      change future turns    upgrade JOB  accept changed code
-  swap JOB ROLE PROFILE   replace an idle seat, optionally with --resume
-  effort JOB ROLE LEVEL   change one idle worker's effort, or use --reset
+  configure JOB [PLAN]    print the plan, or change future turns
+  effort JOB ROLE LEVEL   change the effort of one worker, who remembers everything
+  swap JOB ROLE PROFILE   give a seat to a new agent, who remembers nothing
+  upgrade JOB             accept changed code
 
 when an attempt is uncertain
   settle JOB ROLE         accept what its evidence shows
@@ -51,8 +52,8 @@ teams and members
   retire JOB ROLE REASON  give it up             receive JOB FILE deliver an outside return
 """
 
-CHANGES = ("pause", "resume", "note", "steer", "clear", "configure", "swap", "effort", "upgrade", "settle", "retry", "drop",
-           "interrupt", "restore", "dispatch", "approve", "enroll", "admit", "retire")
+CHANGES = ("pause", "resume", "note", "steer", "clear", "configure", "swap", "effort", "upgrade", "settle",
+           "retry", "drop", "interrupt", "restore", "dispatch", "approve", "enroll", "admit", "retire")
 
 
 def parser():
@@ -94,7 +95,7 @@ def parser():
     log.add_argument("--role")
     log.add_argument("--turn", type=int)
     log.add_argument("--id", help="only this question")
-    messages.options(verb("messages", "Show messages and verified handoffs. Also reads a directory of "
+    messages.options(verb("messages", "Show what the agents said, and to whom. Also reads a directory of "
                           "projected .jsonl files."))
     verb("usage", "Show tokens per role.").add_argument(
         "--meters", action="store_true", help="also ask the adapter for the provider's meters")
@@ -104,25 +105,25 @@ def parser():
     verb("resume", "Open admission again. A background job goes on by itself.")
     tell = verb("note", "Tell a role something. It reads the note before its current turn counts, or with "
                 "its next one. Reads the note from standard input.", "role")
-    steer = verb("steer", "Tell a role at work something, or give a lead that waits for workers a turn now to "
-                 "read it. Reads the note from standard input.", "role")
+    steer = verb("steer", "Tell a role something without waiting for others. A lead that waits for workers "
+                 "gets a turn now. Any other role must be at work. Reads the note from standard input.", "role")
     seen = verb("notes", "Show notes and interrupts, how far they have got, and the receipts.")
     seen.add_argument("role", nargs="?")
     seen.add_argument("--id", help="only this note or interrupt")
     verb("clear", "Close a note.", "note", "reason")
-    verb("configure", "Use a new plan for future turns of a paused job.").add_argument(
-        "plan", type=Path)
-    swap = verb("swap", "Replace a retained role in a drained job. The next real turn starts a new "
-                "conversation. Review the receipt with status first.", "role")
-    swap.add_argument("profile", type=Path, help="JSON file with the complete target profile including model")
-    swap.add_argument("--resume", action="store_true",
-                      help="freeze the predecessor's visible history for the first prompt only")
+    verb("configure", "Use a new plan for future turns of a paused job. Without a plan, print the one in "
+         "force, to edit and give back.").add_argument("plan", nargs="?", type=Path)
+    swap = verb("swap", "Give the seat of a role to a new agent, in a drained job. Its next turn starts a new "
+                "conversation. Until that has answered, another swap can change the choice.", "role")
+    swap.add_argument("profile", type=Path, help="the complete profile of the new agent, as a JSON file")
+    swap.add_argument("--history", action="store_true",
+                      help="let it read what the old agent was asked and what it said, without your own inputs")
     swap.add_argument("--include-inputs", action="store_true",
-                      help="with --resume, authorize sharing this conversation's private operator inputs")
-    effort = verb("effort", "Choose the effort of an idle team worker for future turns, "
-                  "keeping its conversation.", "role").add_mutually_exclusive_group(required=True)
-    effort.add_argument("level", nargs="?", help="lowercase level supported by the worker adapter")
-    effort.add_argument("--reset", action="store_true", help="use the worker’s base profile again")
+                      help="with --history, also your questions, notes, goals and dispatches")
+    effort = verb("effort", "Set the effort of an idle worker for its next tasks. It keeps its conversation.",
+                  "role").add_mutually_exclusive_group(required=True)
+    effort.add_argument("level", nargs="?", help="a level that your adapter supports, in lowercase")
+    effort.add_argument("--reset", action="store_true", help="go back to the effort in the worker's profile")
     accept = verb("upgrade", "Accept the installed code for a paused job.")
     accept.add_argument("--adapter", help="also switch to this adapter")
     accept.add_argument("--check", action="store_true",
@@ -171,9 +172,9 @@ def parser():
     return top
 
 
-def show(value, stream=None):
+def show(value, stream=None, *, pretty=False):
     stream = stream or sys.stdout
-    pretty = stream.isatty() if hasattr(stream, "isatty") else False
+    pretty = pretty or hasattr(stream, "isatty") and stream.isatty()
     print(json.dumps(value, ensure_ascii=False, indent=2 if pretty else None), file=stream, flush=True)
 
 
@@ -201,7 +202,7 @@ def execute(args):
     """Carry out one command. Return an exit code if it is not 0."""
     verb = args.verb
     if verb == "example":
-        return show(KINDS[args.kind].sample)
+        return show(KINDS[args.kind].sample, pretty=True)
     if verb == "jobs":
         for row in views.overview(args.folder.resolve(), Job):
             show(row)
@@ -251,6 +252,9 @@ def execute(args):
         return None
     if verb in ("verify", "usage"):
         return show(views.verify(job) if verb == "verify" else views.usage(job, args.meters))
+    if verb == "configure" and not args.plan:
+        require(job.kind != "desk", "A desk has no plan to change. Use enroll or swap")
+        return show(job.state()["plan"], pretty=True)
     if verb == "upgrade" and args.check:
         return show(job.upgrade(args.adapter, check=True))
     if verb in ("settle", "retry") and args.check:
@@ -263,7 +267,7 @@ def execute(args):
         "steer": lambda: job.steer(args.role, stdin(), key=args.id, turn=args.turn),
         "clear": lambda: job.clear(args.note, args.reason),
         "configure": lambda: job.configure(decode(file(args.plan))),
-        "swap": lambda: job.swap(args.role, decode(file(args.profile)), resume=args.resume,
+        "swap": lambda: job.swap(args.role, decode(file(args.profile)), history=args.history,
                                  include_inputs=args.include_inputs),
         "effort": lambda: job.effort(args.role, args.level),
         "upgrade": lambda: job.upgrade(args.adapter, review=args.review),

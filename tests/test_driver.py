@@ -1,5 +1,6 @@
 """One driver at a time, a record before every effect, and no guessing after a crash."""
 from collections import Counter
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -457,6 +458,42 @@ class Crashes(JobTest):
         self.assertEqual(events[-1]["event"], "driver not started")
         with exclusive(job.root / "driver.lock"):
             self.assertIsNone(job.start())
+
+    def test_a_driver_that_refuses_says_why(self):
+        """The reason used to be in driver.log only, and the status said: use start or run."""
+        job = self.job(TEAM)
+        while job.state()["phase"] != "review":
+            job.run(once=True)
+        (job.root / "work/extra").write_text("edited")
+
+        def drive(command, log):
+            with log.open("a") as out:
+                print('{"seq": 1, "event": "note"}', file=out)
+                try:
+                    self.reopen(job).run()
+                except Hold as exc:
+                    print(json.dumps({"hold": str(exc)}), file=out)
+
+        self.agents.start = drive
+        with self.assertRaisesRegex(Hold, "The work changed after the last report. Run restore"):
+            job.start()
+        events = []
+        job.notify = events.append
+        job.pause()
+        job.resume()
+        self.assertIn("Run restore", events[-1]["reason"])
+        job.restore()
+        self.assertIsNone(job.start())
+        self.assertEqual(job.state()["phase"], "approved")
+
+    def test_a_look_at_the_job_does_not_keep_its_driver_from_starting(self):
+        job = self.job(FLOW)
+        lock = job.root / "driver.lock"
+        lock.touch(mode=0o600)
+        with open(lock, "rb") as reader:
+            fcntl.flock(reader, fcntl.LOCK_SH)      # The moment in which busy() holds it.
+            with patch("cluster_arc.records.time.sleep", lambda seconds: fcntl.flock(reader, fcntl.LOCK_UN)):
+                self.assertEqual(job.run()["phase"], "done")
 
     def test_an_error_outside_the_adapter_stops_the_driver(self):
         job = self.job(FLOW)

@@ -1,10 +1,12 @@
 """The viewer reads compatible jobs without activating them or loading their adapter."""
 
+import contextlib
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
 import re
+import shutil
 import sqlite3
 import unittest
 from unittest import mock
@@ -80,6 +82,40 @@ class Pretty(JobTest):
                 self.assertTrue(call.kwargs["uri"])
                 self.assertTrue(call.args[0].endswith("?mode=ro"))
             self.assertEqual(before, scan(job.root))
+
+    def test_a_journal_that_a_crash_left_behind(self):
+        """A viewer writes nothing, so it waits for the repair. Any other command brings that about."""
+        job = self.job(TEAM)
+        job.run(once=True)
+        source = messages.JobMessages.open(job.root)
+        source()
+        crashed = self.base / "crashed"
+        with contextlib.closing(sqlite3.connect(job.path, isolation_level=None)) as db:
+            db.execute("pragma cache_size=1")
+            db.execute("begin immediate")
+            db.execute("insert into events values(99, ?, 'unfinished')", (b"z" * 100_000,))
+            shutil.copytree(job.root, crashed)
+            db.execute("rollback")
+        self.assertTrue((crashed / "journal.sqlite-journal").stat().st_size)
+        with redirect_stderr(StringIO()) as errors:
+            self.assertEqual(cli.main(["messages", str(crashed)]), 3)
+        self.assertIn("such as status", json.loads(errors.getvalue())["waiting"])
+        # A viewer that is already open goes on afterwards.
+        job.root.rename(self.base / "gone")
+        crashed.rename(job.root)
+        args = cli.parser().parse_args(["messages", str(job.root), "--follow", "--json"])
+        out, errors, waits = StringIO(), StringIO(), []
+
+        def wait(_):
+            waits.append(out.getvalue())
+            if len(waits) == 1:
+                self.assertEqual(self.reopen(job).state()["phase"], "work")
+            return len(waits) < 2
+
+        self.assertEqual(messages.display(source, args, out=out, err=errors, wait=wait), 0)
+        self.assertEqual(waits[0], "")
+        self.assertIn("dispatch 1", waits[1])
+        self.assertEqual(errors.getvalue(), "coverage unavailable-source=1\ncoverage restored\n")
 
     def test_follow_renders_only_new_complete_records(self):
         path = self.base / "messages.jsonl"

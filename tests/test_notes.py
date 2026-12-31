@@ -63,7 +63,7 @@ class Notes(JobTest):
         self.assertEqual([b"Be strict." in turn.prompt for turn in self.agents.of("editor")], [True, True])
         self.assertEqual([b"Be brief." in turn.prompt for turn in self.agents.of("author")], [True, False, False])
         job.clear("n1", "It was")
-        self.assertEqual(self.states(job), {"n1": "closed by operator", "n2": READ})
+        self.assertEqual(self.states(job), {"n1": "read and closed by operator since", "n2": READ})
 
     def test_a_new_conversation_gets_the_open_notes_again(self):
         job = self.start(FLOW)
@@ -87,7 +87,7 @@ class Notes(JobTest):
         self.agents.table.clear()
         s = job.settle("lead")
         self.assertEqual((s["active"]["lead"]["status"], s["active"]["lead"]["number"]), ("issued", 2))
-        self.assertEqual(self.states(job), {"n1": "sent in the current turn, which has not answered yet"})
+        self.assertEqual(self.states(job), {"n1": "waiting in the request that goes out next"})
         self.assertEqual(job.run()["phase"], "approved")
         *_, before, after = self.agents.of("lead")
         self.assertIn(b"[n1] Name the files that changed.", after.prompt)
@@ -102,17 +102,62 @@ class Notes(JobTest):
         self.assertIn(b"[n1] Use one worker.", self.agents.of("lead")[1].prompt)
 
     def test_a_limit_takes_notes_along_if_the_request_can_change(self):
-        for session, first in (("cut-off", True), (None, False)):
+        for session in ("cut-off", None):
             with self.subTest(session=session):
                 job = self.start(TEAM, name=f"limit-{session}")
                 self.during("writer", then=lambda turn: Limited(int(self.clock()), session=session))
                 self.assertEqual(job.run()["phase"], "approved")
                 prompts = [turn.prompt for turn in self.agents.of("writer")]
-                self.assertEqual(b"[n1] Mind the title." in prompts[1], first)
-                self.assertEqual(len(prompts), 2 if first else 3)
-                self.assertIn(b"[n1] Mind the title.", prompts[-1])
-                if not first:
-                    self.assertEqual(prompts[1], prompts[0], "an unsent request is repeated word for word")
+                self.assertEqual(len(prompts), 2)
+                self.assertIn(b"[n1] Mind the title.", prompts[1])
+                self.assertEqual(prompts[1].startswith(prompts[0]), session is None,
+                                 "a request that did not arrive goes out again, with the note")
+
+    def test_a_turn_that_has_not_started_takes_the_note_along(self):
+        """You pause, say what should be different, and resume. The worker used to do the whole task first."""
+        for how in ("note", "one turn", "steer"):
+            with self.subTest(how=how):
+                job = self.start(TEAM, name=how)
+                self.agents.table[("lead", 1)] = lambda turn, job=job: (job.pause(), done("assign")(turn))[1]
+                self.assertEqual(job.run()["active"]["writer"]["status"], "issued")
+                if how == "steer":
+                    job.steer("writer", b"Use the new title.", key="title")
+                else:
+                    job.note("writer", b"Use the new title.", key="title", turn=1 if how == "one turn" else None)
+                self.assertEqual(self.states(job), {
+                    "title": "waiting it goes out with the next request of the current turn"})
+                job.resume()
+                self.assertEqual(job.run()["phase"], "approved")
+                only, = self.agents.of("writer")
+                self.assertIn(b"Work on writer.", only.prompt)
+                self.assertTrue(only.prompt.endswith(b"## Notes from the operator\n\n[title] Use the new title.\n"))
+                row, = views.notes(job)
+                events = {entry["receipt"]: entry["event"] for entry in views.log(job)}
+                self.assertEqual((row["state"], events[row["receipts"]["sent"]], events[row["receipts"]["read"]]),
+                                 ("read", "start", "settle"))
+                self.assertTrue(views.verify(job)["verified"])
+
+    def test_a_question_that_waits_takes_it_along_as_well(self):
+        job = self.start(DESK)
+        job.ask("reviewer", b"Which one?", key="one")
+        job.ask("reviewer", b"And then?", key="two")
+        job.note("reviewer", b"I mean the lines.")
+        job.run()
+        first, second = self.agents.calls
+        self.assertEqual((first.prompt, second.prompt),
+                         (b"Which one?\n\n## Notes from the operator\n\n[n1] I mean the lines.\n", b"And then?"))
+
+    def test_a_backup_gets_what_the_assignment_took_in(self):
+        job = self.start(plan(TEAM, roles__worker__backup={"model": "spare"}))
+        self.agents.table = {("lead", 1): lambda turn: (job.pause(), done("assign")(turn))[1],
+                             ("writer", 1, 1): lambda turn: Limited(int(self.clock()))}
+        job.run()
+        job.note("writer", b"Use blue.")
+        job.resume()
+        self.assertEqual(job.run()["phase"], "approved")
+        first, backup = self.agents.of("writer")
+        self.assertEqual([turn.prompt.count(b"Use blue.") for turn in (first, backup)], [1, 1])
+        self.assertEqual(backup.profile, {"model": "spare"})
 
     def test_a_pause_holds_the_note_back_as_well(self):
         job = self.start(FLOW)
@@ -145,7 +190,7 @@ class Notes(JobTest):
                 self.assertEqual([turn.attempt for turn in asked], [1, 2, 1])
                 self.assertIn(b"[n1] I mean the second one.", asked[1].prompt)
                 self.assertEqual(asked[2].prompt, b"Something else.")
-                self.assertEqual(self.states(job), {"n1": f"closed by {role}"})
+                self.assertEqual(self.states(job), {"n1": f"read and closed by {role} since"})
                 self.assertEqual(job.answer(key), f"From {role}.")
 
     def test_dropping_a_question_closes_its_notes(self):
@@ -164,7 +209,7 @@ class Notes(JobTest):
         job = self.start(FLOW, {("author", 1): done("ok", resolved={"n1": "The first line has the date."})})
         job.note("author", b"Mention the date.")
         job.run()
-        self.assertEqual(self.states(job), {"n1": "closed by author"})
+        self.assertEqual(self.states(job), {"n1": "read and closed by author since"})
         self.assertTrue(views.verify(job)["verified"])
 
     def test_no_result_ever_counts_before_its_notes_were_read(self):
@@ -228,9 +273,10 @@ class Conversations(JobTest):
         job.retry("writer", confirmed="No command ran")
         job.resume()
         self.assertEqual(job.run()["phase"], "approved")
-        first, _, again, noted = self.agents.of("writer")
-        self.assertEqual((again.prompt, again.session), (first.prompt, None))
-        self.assertIn(b"[n1] Use blue.", noted.prompt, "it was only in the conversation that is gone")
+        first, _, again = self.agents.of("writer")
+        self.assertTrue(again.prompt.startswith(first.prompt))
+        self.assertIsNone(again.session)
+        self.assertIn(b"[n1] Use blue.", again.prompt, "it was only in the conversation that is gone")
         self.assertTrue(views.verify(job)["verified"])
 
     def test_a_later_result_taken_back_also_starts_from_its_assignment(self):
@@ -266,7 +312,7 @@ class Live(JobTest):
                 self.agents.table[("author", 1, 1)] = lambda turn: (job.note("author", b"Add a date."), outcome(turn))[1]
                 self.assertEqual(job.run()["phase"], "done")
                 self.assertFalse(any(b"Add a date." in turn.prompt for turn in self.agents.calls))
-                self.assertEqual(views.notes(job)[0]["state"], "closed" if kind == "done" else "read")
+                self.assertEqual(views.notes(job)[0]["state"], "read")
 
     def test_a_broken_list_costs_a_segment_and_not_the_turn(self):
         for heard in (None, "n12", {"n1": True}, 7):
@@ -283,7 +329,9 @@ class Live(JobTest):
         self.agents.table[("author", 1, 1)] = lambda turn: (
             job.note("author", b"Add a date."), Limited(int(self.clock()), heard=("n1",)))[1]
         job.run()
-        self.assertIn(b"[n1] Add a date.", self.agents.of("author")[2].prompt)
+        first, second = self.agents.of("author")[:2]
+        self.assertNotIn(b"Add a date.", first.prompt)
+        self.assertIn(b"[n1] Add a date.", second.prompt)
 
     def test_a_program_can_watch_the_file(self):
         path = self.base / "agent.py"
@@ -412,6 +460,20 @@ class Rules(unittest.TestCase):
         self.refuse("settle", **m.answer(self.role, report=digest("r"), choice="ok", heard=["n1"]))
         m.settle(self.role, "ok", resolved={"n1": digest("done")})
         self.assertEqual(m.s["notes"]["n1"]["read"], [m.s["sessions"][self.role]["id"]])
+
+    def test_a_start_changes_the_request_only_for_notes(self):
+        m = Machine(DESK)
+        m("ask", key="q", role="reviewer", request=digest("q"), profile="default")
+        self.assertRaises(Hold, m, "start", **m.at("reviewer"), request=digest("other"))
+        m("note", role="reviewer", text=digest("note"))
+        for more in (dict(notes=["n1"]), dict(notes=["n1"], request=digest("q")),
+                     dict(notes=["n2"], request=digest("both")), dict(notes=["n1", "n1"], request=digest("both"))):
+            with self.subTest(**more):
+                self.assertRaises(Hold, m, "start", **m.at("reviewer"), **more)
+        m("start", **m.at("reviewer"), notes=["n1"], request=digest("both"))
+        turn = m.turn("reviewer")
+        self.assertEqual((turn["request"], turn["task"], turn["noted"]), (digest("both"), digest("both"), []))
+        self.assertEqual(late_notes(m.s, turn), [])
 
     def test_a_repeated_request_cannot_claim_new_notes(self):
         m = self.m

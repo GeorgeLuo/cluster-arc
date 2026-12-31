@@ -9,15 +9,15 @@ import fcntl
 import threading
 import traceback
 
-from . import handoff
+from . import history
 from .adapters import Continue, Done, Limited, Refused, Running, Unsent, request, returned
 from .messages import Spool
 from .packets import (LIMIT, NOTED, REFUSED, SEGMENT, UNREADABLE, Unreadable, check_plan, compose,
-                      follow_up, read_decision, read_plan, takeover, worker_request)
+                      follow_up, read_decision, read_plan, takeover, with_notes, worker_request)
 from .records import (Hold, Pending, canonical, directory, exclusive, holds, now, put, require,
                       syncdir)
 from .team import RESERVED
-from .turns import CORRECTIONS, RESENDS, bound_notes, code, late_notes, steered
+from .turns import CORRECTIONS, RESENDS, bound_notes, code, late_notes
 from .usage import normalize
 
 LONGEST_ANSWER = 4 << 20
@@ -98,8 +98,12 @@ class Driver:
         for role, turn in list(s["active"].items()):
             if turn["status"] != "limited" or job.rules.closed(s, turn):
                 continue
+            if turn["kind"] == "work" and s["fault"]:
+                # The round is over for everyone. Neither a reset nor a backup is worth waiting for.
+                s = job.give_up(journal, s, turn, job.objects.save(dict(round="stopped by a worker")))
+                continue
             moment, change, backup = int(job.clock()), dict(request=turn["request"]), False
-            if (turn["kind"] != "ask" and role not in s["switched"] and not steered(s, role)
+            if (turn["kind"] != "ask" and role not in s["switched"]
                     and job.rules.role(s, role).get("backup")):
                 backup = True
                 if turn["ran"] or turn["request"] != turn["task"]:
@@ -156,21 +160,20 @@ class Driver:
             s = job.state()
             turn = s["active"].get(role)
             limit = turn and self._empty_meter(turn["profile"])
-            doubt = turn and job.doubt(s, turn)
+            trouble = turn and self._trouble(s, turn)
             with job.change() as (journal, s):
                 turn = s["active"].get(role)
                 if not turn or turn["id"] != key or job.rules.closed(s, turn):
                     return
-                if doubt:
+                if trouble:
                     job.record(journal, s, "hold", role=role, id=key,
-                               evidence=job.evidence(turn, error=_describe(Hold(doubt))))
+                               evidence=job.evidence(turn, error=_describe(trouble)))
                     return
                 if limit:
                     job.record(journal, s, "limit", role=role, id=key, **self._limited(turn, limit))
                     return
-                start = dict(role=role, id=key, **handoff.prepare(job, s, turn))
-                if "request" in start:
-                    turn = job.rules.on_start(s, start, now())["active"][role]
+                start = dict(role=role, id=key, **self._changed(s, turn))
+                turn = job.rules.on_start(s, start, now())["active"][role]
                 view = job.view(s, turn)
                 # As long as the folder has this name, the adapter was not called.
                 ready = directory(job.root / "turns" / ("." + key))
@@ -191,6 +194,24 @@ class Driver:
             self.failure = exc
         finally:
             self.settled.set()
+
+    def _trouble(self, s, turn):
+        """Look again at what this attempt rests on. Return the reason why it must not go out."""
+        try:
+            doubt = self.job.doubt(s, turn)
+            require(not doubt, doubt)
+            history.check(self.job, s, turn)
+        except Exception as exc:
+            return exc
+        return None
+
+    def _changed(self, s, turn):
+        """What is new in a request that goes out now: the history of a seat, and late notes."""
+        text, notes = history.first_request(self.job, s, turn), late_notes(s, turn)
+        if text is None and not notes:
+            return {}
+        text = text or self.job.objects.read(turn["request"]).decode()
+        return self._with(notes, with_notes(self.job, s, text, notes))
 
     def _empty_meter(self, profile):
         """Read the meter without letting it get in the way. Unknown usage blocks nothing."""
@@ -290,19 +311,24 @@ class Driver:
                 unreadable=False, **self._go_on(s, turn, SEGMENT, **heard))
         require(type(outcome.text) is str and outcome.text.strip()
                 and len(outcome.text.encode()) <= LONGEST_ANSWER, "There is no usable final answer")
-        shared = self._answered(turn, outcome) | heard
-        shared["evidence"] = self.job.evidence(turn, proof=outcome.proof, progress=progress,
-                                               answer=self.job.objects.save(outcome.text))
+        shared, about = self._answered(turn, outcome) | heard, dict(
+            proof=outcome.proof, progress=progress, answer=self.job.objects.save(outcome.text))
+
+        def goes_back(lead, unreadable):
+            return "continue", shared | dict(evidence=self.job.evidence(turn, **about), unreadable=unreadable,
+                                             **self._go_on(s, turn, lead, **heard))
+
         if waiting:
             # No result counts before the role has read what the operator told it meanwhile.
-            return "continue", shared | dict(unreadable=False, **self._go_on(s, turn, NOTED, **heard))
+            return goes_back(NOTED, False)
         try:
             choice, body, plan = self._decision(s, turn, outcome)
         except Unreadable as exc:
             require(turn["corrections"] < CORRECTIONS, f"The answer is unreadable: {exc}")
-            return "continue", shared | dict(
-                unreadable=True, **self._go_on(s, turn, UNREADABLE.format(exc), **heard))
-        data = shared | dict(report=self.job.objects.save(body))
+            return goes_back(UNREADABLE.format(exc), True)
+        if plan.get("tasks"):
+            about["tasks"] = plan["tasks"]  # The requests also hold what the packets add.
+        data = shared | dict(evidence=self.job.evidence(turn, **about), report=self.job.objects.save(body))
         resolved = {note: self.job.objects.save(str(why)) for note, why in (outcome.resolved or {}).items()}
         # A note to one turn or question ends with it.
         resolved |= dict.fromkeys(bound_notes(s, turn), data["report"])

@@ -1,7 +1,12 @@
 """Write-once files, locks, private paths and content-addressed trees."""
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import fcntl
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -99,6 +104,58 @@ class Files(unittest.TestCase):
             with self.assertRaises(Pending), exclusive(lock):
                 self.fail("two holders")
         self.assertFalse(busy(lock))
+
+    def test_a_look_does_not_take_the_lock_away(self):
+        """Whoever asks for the status shares the lock for an instant, and is no holder."""
+        lock, naps = self.root / "lock", []
+        lock.touch(mode=0o600)
+        with open(lock, "rb") as reader:
+            fcntl.flock(reader, fcntl.LOCK_SH)
+
+            def nap(seconds):
+                naps.append(seconds)
+                if len(naps) == 3:
+                    fcntl.flock(reader, fcntl.LOCK_UN)
+
+            with patch("cluster_arc.records.time.sleep", nap), exclusive(lock):
+                self.assertTrue(busy(lock))
+                fcntl.flock(reader, fcntl.LOCK_UN)
+                with self.assertRaises(Pending), exclusive(lock):
+                    self.fail("two holders")
+            self.assertEqual(len(naps), 3, "a real holder is reported at once")
+            # Even a look that never ends does not block anybody for good.
+            fcntl.flock(reader, fcntl.LOCK_SH)
+            naps.clear()
+            with patch("cluster_arc.records.time.sleep", lambda seconds: naps.append(-1)):
+                with self.assertRaises(Pending), exclusive(lock):
+                    self.fail("the lock is shared")
+            self.assertEqual(len(naps), 200)
+
+    def test_only_one_of_many_gets_the_lock(self):
+        lock, held, most, done = self.root / "lock", [0], [0], threading.Event()
+        lock.touch(mode=0o600)
+
+        def look():
+            while not done.is_set():
+                busy(lock)
+
+        def take(_):
+            with contextlib.suppress(Pending), exclusive(lock):
+                held[0] += 1
+                most[0] = max(most[0], held[0])
+                time.sleep(0.001)
+                held[0] -= 1
+                return 1
+            return 0
+
+        with ThreadPoolExecutor(6) as pool:
+            looks = [pool.submit(look) for _ in range(2)]
+            taken = sum(pool.map(take, range(200)))
+            done.set()
+            for one in looks:
+                one.result()
+        self.assertEqual(most[0], 1)
+        self.assertGreater(taken, 0)
 
     def test_validators(self):
         for check, good, bad in (

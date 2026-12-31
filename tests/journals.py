@@ -213,22 +213,49 @@ class Examples:
         return job
 
     def swap(self):
-        job = self.job("swap", DESK)
-        job.ask("reviewer", b"Which verse?", key="first")
+        """The choice of a new agent is corrected. Another seat is given up instead of a first question."""
+        job = self.job("swap", plan(DESK, members__second={"profiles": {"default": {"model": "example"}}}))
+        for role in ("reviewer", "second"):
+            job.ask(role, b"Which verse?", key=f"first-{role}")
         job.run()
         job.pause()
-        job.swap("reviewer", {"model": "example-new", "effort": "high"},
-                 resume=True, include_inputs=True)
+        job.swap("reviewer", {"model": "example-typo"})
+        job.swap("reviewer", {"model": "example-new", "effort": "high"}, history=True, include_inputs=True)
+        job.swap("second", {"model": "example-new"})
+        job.retire("second", "Not needed any more")
         job.resume()
         job.ask("reviewer", b"Explain it.", key="next")
         job.run()
         return job
 
     def steer(self):
-        job = self.job("steer", DESK)
-        job.ask("reviewer", b"Which line?", key="line")
-        job.steer("reviewer", b"Count from one.", key="count")
+        """A lead that waits is steered. Then a worker gets an effort, a new agent, and a note before it starts."""
+        job, steered = self.job("steer", plan(TEAM, roles__arbiter=None)), threading.Event()
+        self.agents.table = {
+            ("lead", 1): done("assign", workers=("ann", "bob")), ("bob", 1): lambda turn: (
+                steered.wait(60), routine(turn))[1],
+            ("lead", 2): lambda turn: (steered.set(), done("wait", "Bob goes on.")(turn))[1],
+            ("lead", 4): lambda turn: (job.pause(), done("assign", workers=("ann",))(turn))[1]}
+
+        def wait(seconds):
+            s = job.state()
+            if not s["notes"] and s["active"].get("bob", {}).get("status") == "running" and len(s["active"]) == 1:
+                job.steer("lead", b"Keep it short.", key="short")
+            self.clock.wait(seconds)
+
+        job.wait = wait
+        job.decide("dispatch", b"Two verses, please.")
         job.run()
+        job.effort("ann", "high")
+        job.pause()
+        job.swap("ann", {"model": "example-new", "effort": "low"}, history=True)
+        job.resume()
+        job.decide("dispatch", b"A third verse, please.")
+        job.run()
+        job.note("ann", b"It should rhyme.")
+        job.resume()
+        job.run()
+        job.decide("approve", b"Good.")
         return job
 
 

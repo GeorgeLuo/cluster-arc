@@ -60,8 +60,8 @@ The plan describes the three roles.
 | `profile` | Settings for your adapter. The harness does not interpret them, but the adapter must report that it really used them. |
 | `instructions` | Optional text at the start of each request to that role. |
 | `backup` | Optional second profile that takes over when a usage limit stops the first. |
-| `worker_profiles` | Optional top-level map of worker names to complete profiles, maintained by [swap](members.md#replace-a-seat). |
-| `worker_efforts` | Optional top-level map from individual worker names to effort levels. |
+| `worker_efforts` | Optional, next to `roles`. The [effort](#set-a-workers-effort) of single workers, by name. |
+| `worker_profiles` | Optional, next to `roles`. Complete profiles of single workers, by name. They have no backup. [swap](members.md#give-a-seat-to-another-agent) writes them. |
 | `parallel` | Most workers at a time. The default is 4. |
 | `window` | Length of a usage window in seconds, used when the provider does not report a reset. |
 | `max_turns` | Stop starting turns after this many attempts. Raise it with `configure`. |
@@ -93,47 +93,40 @@ cluster-arc notes steered
 cluster-arc clear steered n1 "The dispatch says so now"
 ```
 
-A role reads a note before its current turn counts. If it is at work, its answer goes
-back once with the note, and only the answer after that is used. If it is idle, the note
-is part of its next request. Each conversation gets a note once. Should the role start a
-new conversation, it gets all open notes again, so `clear` those that no longer apply.
+A role reads a note before its current turn counts.
+
+* If the turn has not gone out yet, for example because the job is paused, the note goes with it.
+* If the role is at work, its answer goes back once with the note. Only the answer after that
+  is used.
+* If the role is idle, the note is part of its next request.
+
+Each conversation gets a note once. Should the role start a new conversation, it gets all open
+notes again, so `clear` those that no longer apply.
 
 A long turn does not have to end first. Some adapters
 [pass notes on](adapters.md#talk-to-a-running-agent) to an agent at work. With
 any adapter that can stop a turn, write the note and then use
 `cluster-arc interrupt JOB ROLE`. The role goes on at once, with what you told it.
 
-### Wake a waiting lead
+### Steer a lead that waits
 
-A plain `note` leaves the lead's wait unchanged. Use `steer` to give the lead
-a turn even with **no worker returns** and a wait for everyone. The same
-driver can run the retained lead alongside the workers. No free worker slot
-or active lead turn number is needed.
+A lead that has given out work waits for its workers, and a note waits with it. A **steer** does
+not wait. The lead gets a turn for it right away, while the workers go on.
 
 ```console
-$ echo "Ask the writer to check the second verse." | cluster-arc steer poem lead --id verse-check
-$ cluster-arc notes poem --id verse-check
-$ cluster-arc log poem --role lead
+$ echo "Ask the writer to check the second verse." | cluster-arc steer poem lead
 ```
 
-If the lead is already active the steer goes to that turn. Other roles can
-only be steered while active. Use `note` to leave direction for an idle role.
-A waiting lead can reply with `wait`, send notes to busy workers or assign
-idle ones. It still needs everyone back for a candidate or stop. Returns
-arriving while it thinks are kept for its next turn. A steer does not lift a
-pause, hold, capacity wait, stop barrier or attempt limit. An open steer
-keeps its recipient through a quota reset, even when a backup is configured.
-Resolve or clear it before replacing that seat. A foreground-only job still
-needs its driver. A background job can wake its normal driver.
+In this turn the lead can write to a worker that is busy, give an idle one a task, or just go on
+waiting. Reports that come in meanwhile are part of its next request. A candidate or a stop
+has to wait until everybody is back.
 
-Use a stable `--id` to reattach and `--expect RECEIPT` to reject a stale
-first command. A steer belongs to one turn. A dropped turn or a repeated
-ID cannot trigger another wake. With `--turn N` the specified active turn
-must exist. Inspect `notes` for `steer: true` and the receipts. A steer
-is `queued` until included in a request or acknowledged through the inbox.
-`prepared` means the prompt includes it. A `started` receipt records an
-attempt, which may still fail. Only `read` records confirmed conversation
-intake. Clearing or dropping an unread steer closes it without that proof.
+For any role at work, a steer is a note to its current turn. A role that has no turn cannot be
+steered, apart from a lead that waits. Leave it a note.
+
+Some things come before a steer. These are a pause, a held turn, a stopped round and
+`max_turns`. `cluster-arc notes` says if one of them is in the way. A steer ends with the turn
+that got it. If you `drop` that turn, steer the lead again to give it another one.
 
 ### Reach exactly one turn, once
 
@@ -150,57 +143,61 @@ $ cluster-arc notes steered --id stop-3
 * With `--turn`, a command for a turn that is over is refused. A note for one turn is read
   in that turn or not at all.
 * With `--id`, you can repeat a command whose output you lost. The note is still written
-  once, and an interrupt never reaches a later attempt.
-* `notes` shows what became of each note and interrupt, with the receipts that prove it.
+  once, a steer gives the lead no second turn, and an interrupt never reaches a later attempt.
+* `notes` shows what became of each of them, with the receipts that prove it. A steer has
+  `"steer": true`.
 
-| State of a note | Meaning |
+| State of a note or steer | Meaning |
 | --- | --- |
-| `waiting` | Recorded. It is read before the current turn counts, or with the next one. |
-| `sent` | It is in the current request. The role has not answered since. |
-| `read` | The conversation that has it has answered. |
-| `closed` | The role reported it as settled, its turn is over, or you cleared it. |
+| `waiting` | Recorded. `about` says what it waits for. |
+| `sent` | A request that has it went out. Nobody knows yet whether it arrived. |
+| `read` | The conversation that has it has answered. Nothing else proves that it arrived. `about` says if it was closed since. |
+| `closed` | You cleared it, or its turn was dropped, before anybody read it. |
 | `expired` | It was for one turn, which ended first. |
 
 An interrupt is `requested` until its attempt ends. It is `interrupted` only if the adapter
 confirms that, and `completed first` if the answer was faster. If the turn is `held`, you decide
 how it goes on, and `verified` says whether the adapter confirmed the stop.
 
-`pause` lets running turns finish and starts nothing new. `resume` goes on.
-`drain` pauses and returns when the running turns have finished. While a job is
-paused, `configure JOB plan.json` replaces the plan for future turns. Changing the
-shared profile starts new conversations. Use individual efforts to keep them.
+## Change the plan
+
+`pause` lets running turns finish and starts nothing new. `resume` goes on. `drain` pauses and
+returns when the running turns have finished. While a job is paused, `configure` changes the
+plan for future turns, for example to raise `max_turns`.
+
+```sh
+cluster-arc drain steered
+cluster-arc configure steered > current.json
+cluster-arc configure steered current.json
+cluster-arc resume steered
+```
+
+Without a file, `configure` prints the plan in force. Edit that one and not the file from which
+you created the job, because `effort` and `swap` have changed the plan since. A role whose
+`profile` changes starts a new conversation. A plan that would take a seat away from the agent
+that [swap](members.md#give-a-seat-to-another-agent) or a usage limit put there is refused.
 
 ## Set a worker's effort
 
-For example, give the shared worker profile an effort of `high` and put
-`"worker_efforts": {"writer": "low", "editor": "xhigh"}` at the top of the plan.
-Each override changes only `profile.effort`. Naming a worker here reserves no slot
-and starts no conversation. The lead assigns work by name as usual.
+All workers share one profile. If one of them should think harder than the others, or less, set
+its effort.
 
 ```sh
 cluster-arc effort poem writer high
-cluster-arc status poem
-cluster-arc log poem --role writer
 cluster-arc effort poem writer --reset
 ```
 
-Use a worker already assigned, [carried](members.md#give-a-member-a-seat-in-another-job)
-or named in the map. The worker must be idle. Other roles can keep working.
-Use `--expect RECEIPT` from `status` to refuse a change if the job moved on.
-`--reset` removes the override, restoring that worker's named profile or the
-shared default. A named profile keeps the worker instructions and has no
-shared backup. Keep `worker_profiles` in any later full plan that needs them.
-A full plan replacement also removes omitted
-overrides. Both paths protect unfinished turns, including queued tasks, holds
-and waits for capacity. A retry keeps the original attempt's profile. A worker
-that switched to its backup uses that backup as written.
+This changes `effort` in the profile of that worker's next tasks and questions, and nothing else.
+The worker keeps its conversation, and nobody has to stop for it. A task that it already has
+keeps its effort, even if it is sent again.
 
-`status` shows configured overrides in `worker_efforts`. Check `active` for the
-issued profile and `last` for the verified one. The setting applies to later tasks
-and questions after approval. Use a lowercase name for a level that your
-[adapter](adapters.md#your-own-class) supports on both fresh and resumed turns.
-Upgrade older jobs before using the field or command. Older readers will refuse
-a journal that uses them.
+To choose from the start, name workers in the plan, such as
+`"worker_efforts": {"writer": "low", "editor": "xhigh"}`. That starts none of them. The lead gives
+out the work as usual. A plan that leaves an entry out removes it.
+
+Your [adapter](adapters.md#your-own-class) decides which levels exist. `status` shows the
+settings in `worker_efforts`, and the profile that each turn really has under `active` and `last`.
+A worker that went on with its `backup` uses that as it is written.
 
 ## Take the arbiter's seat
 

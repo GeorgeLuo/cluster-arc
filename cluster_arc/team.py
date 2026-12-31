@@ -17,7 +17,7 @@ whether a report is true, which is the arbiter's job.
 from .asks import Asks
 from .checks import count, fields, name, pin
 from .records import require
-from .turns import filename, role_settings, target, without
+from .turns import SWAPPED, filename, role_settings, steered, target, without
 
 CONTROLLERS = ("arbiter", "lead")
 RESERVED = (*CONTROLLERS, "worker", "operator")     # never the name of a worker
@@ -139,7 +139,7 @@ class Team(Asks):
     def due(self, s):
         if s["phase"] == "work" and s["active"]:
             # A stop ends the round for everyone, so then the lead waits for all in any case.
-            early = (s["until"] == "any" and s["unread"]) or self._steered(s)
+            early = s["until"] == "any" and s["unread"] or steered(s, "lead")
             return "lead" if early and not s["fault"] and "lead" not in s["active"] else None
         if s["active"] or s["phase"] == "approved":
             return None
@@ -149,12 +149,6 @@ class Team(Asks):
 
     def wakes(self, s, role):
         return role == "lead" and s["phase"] == "work"
-
-    @staticmethod
-    def _steered(s):
-        """Only a steer that has yet to be attached to a turn can wake the lead."""
-        return any(note.get("wake") and note["role"] == "lead" and not note["closed"]
-                   and not note["turn"] for note in s["notes"].values())
 
     def decisions(self, s, turn):
         if turn["role"] == "arbiter":
@@ -295,7 +289,7 @@ class Team(Asks):
     def withdraw(self, s, role):
         """A paused operator may take back a worker's result before the lead sees it."""
         turn = s["latest"].get(role)
-        require(role not in s.get("replacements", {}), "Cannot retry a previous occupant's result")
+        require(role not in s.get("replacements", {}), "This result belongs to the agent that was replaced")
         require(s["phase"] == "work" and s["paused"] and not s["active"] and role in s["unread"],
                 "Only a paused, unread worker result can be retried")
         reports = without(s["reports"], role)
@@ -322,9 +316,11 @@ class Team(Asks):
             return super().on_configure(s, d, at)
         fields(d, ("role", "effort"))
         role, level = d["role"], d["effort"]
+        require(role not in CONTROLLERS, "Only workers have an effort of their own. "
+                f"Change the profile of the {role} with swap or configure")
         self.worker_profile(s, role)
         require(role not in s["active"], "This worker has an unfinished turn")
-        require(role not in s.get("replacements", {}), "A pending replacement keeps its effort")
+        require(role not in s.get("replacements", {}), SWAPPED.format(role))
         require(role not in s["switched"], "This worker is using its backup")
         levels = s["plan"].get("worker_efforts", {})
         levels = without(levels, role) if level is None else levels | {role: level}
@@ -333,8 +329,8 @@ class Team(Asks):
     def reconfigure(self, s, plan):
         check(plan)
         old, new = s["plan"].get("worker_efforts", {}), plan.get("worker_efforts", {})
-        require(all(old.get(r) == new.get(r) for r in s.get("replacements", {})),
-                "A pending replacement keeps its effort")
+        for r in s.get("replacements", {}):
+            require(old.get(r) == new.get(r), SWAPPED.format(r))
         require(all(old.get(r) == new.get(r) for r in s["active"]),
                 "A worker with an unfinished turn keeps its effort")
         require(all(old.get(r) == new.get(r) for r in s["switched"]),

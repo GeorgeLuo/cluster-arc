@@ -227,6 +227,26 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.json("run", "flow")["state"], "spent")
         self.assertIn("already uses", (self.json("pause", "flow"), self.refused("upgrade", "flow"))[1])
 
+    def test_the_plan_in_force_can_be_printed_and_edited(self):
+        """After a swap or an effort, the file that the job was created from is out of date."""
+        self.create("team", "--goal", "goal.md")
+        self.json("run", "team")
+        self.json("effort", "team", "writer", "high")
+        self.json("pause", "team")
+        Path("new.json").write_text('{"model": "other"}')
+        self.json("swap", "team", "lead", "new.json")
+        self.assertIn("lead waits for the first turn", self.refused("configure", "team", "team.json"))
+        text = self.run_cli("configure", "team")
+        self.assertGreater(len(text.splitlines()), 10, "it is meant for an editor")
+        current = json.loads(text)
+        self.assertEqual((current["roles"]["lead"]["profile"], current["worker_efforts"]),
+                         ({"model": "other"}, {"writer": "high"}))
+        Path("current.json").write_text(json.dumps(current | dict(max_turns=99)))
+        self.json("configure", "team", "current.json")
+        self.assertEqual(json.loads(self.run_cli("configure", "team"))["max_turns"], 99)
+        self.create("desk")
+        self.assertIn("Use enroll or swap", self.refused("configure", "desk"))
+
     def test_effort_changes_one_workers_future_turns(self):
         sample = plan(TEAM, roles__arbiter=None, roles__worker__profile__effort="high",
                       worker_efforts={"writer": "low"})
@@ -323,7 +343,7 @@ class Terminal(unittest.TestCase):
             self.json("note", "live", "reviewer", "--turn", "3", "--id", "enough", stdin=b"Enough.")
             self.json("interrupt", "live", "reviewer", "--turn", "3", "--id", "stop-three")
         self.assertIn("I read: ", self.run_cli("answer", "live", "three", "--wait"))
-        self.assertEqual(self.json("notes", "live", "--id", "enough")["state"], "closed")
+        self.assertEqual(self.json("notes", "live", "--id", "enough")["state"], "read")
         events = [json.loads(line)["event"] for line in self.run_cli("log", "live", "--id", "three").splitlines()]
         self.assertEqual(events, ["ask", "start", "note", "interrupt", "continue", "start", "settle"])
         self.assertEqual({json.loads(line)["turn"] for line in self.run_cli(

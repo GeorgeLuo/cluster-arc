@@ -16,20 +16,18 @@ cluster-arc messages poem --json
 is new. Press Ctrl-C to leave. The viewer cannot start, steer or slow down anything, so any
 number of people can watch.
 
-Alongside visible progress and finals, the viewer labels journaled routes such as
-`poem/lead  -> writer  assignment` and `poem/writer  -> lead  reply`. A route
-means the harness recorded the handoff. It does not prove the recipient read it.
-`--role` matches either end. Use `--handoffs` for just the exchanges or
-`--no-handoffs` for the original progress and final records. Filtering precedes
-the global `-n` limit.
+When one agent hands something to another, the heading shows both, such as
+`poem/lead  -> writer  assignment` and `poem/writer  -> lead  reply`. That covers dispatches, tasks,
+notes from the lead to a busy worker, reports, stops and results that go to the arbiter. It means
+that the journal has the handoff, and not that the other agent has read it. `--handoffs` shows
+nothing else. `--no-handoffs` shows every answer as it was written instead. `--role` finds a role at
+either end. All filters apply before `-n` counts.
 
-Teams show dispatches, issued tasks, lead notes to active workers, returns, stops
-and review submissions. Only the task inside a matching worker packet is shown.
-An unknown packet format gets a placeholder. Desk questions stay private unless
-a trusted integration can identify a routed assignment and its matching reply.
-Ordinary operator questions, steering, internal instructions and raw traces are
-never used as handoff text. The same precautions against terminal controls and
-possible credentials apply to all visible text. No filter finds every secret.
+**Your questions, notes and steers are not shown**, and neither are the goal, the instructions, tools
+or hidden reasoning. Only a dispatch or approval that you write in the seat of the arbiter is.
+`cluster-arc notes JOB` has your notes. A message that contains control characters or something that
+looks like a secret is withheld. No filter finds every secret, so an adapter must only pass on what
+may be seen.
 
 ## Reading the output
 
@@ -64,51 +62,40 @@ Headings start in the first column. Each sender keeps its color for the
 session. The palette repeats after four senders. Message bodies stay four
 spaces in, even when they contain headings of their own.
 
-The terminal renders Markdown headings, inline emphasis and code, hanging
-lists, indented and fenced code, and pipe tables with a header separator.
-Narrow tables wrap their cells or become labeled records. Long hashes, paths
-and code lines wrap without shortening. An unfinished fence ends at the message
-boundary. Formatting never carries over to the next speaker.
+A terminal shows Markdown the way it is meant, with headings, emphasis, lists,
+code and tables. A table that is too wide becomes a list of its rows. Long
+paths and lines of code wrap, and nothing is shortened.
 
-`--plain` keeps the original line breaks, Markdown and tabs without styles or
-wrapping. Body indentation and the blank line below the heading remain. This
-is also the default for a pipe or file. Use it to copy a long command.
-`--color auto` uses the terminal and `TERM`. `--color never` disables styles.
-A nonempty `NO_COLOR` overrides even `--color always`.
+`--plain` prints the original text, with its Markdown and without wrapping. Use
+it to copy a long command. A pipe or a file gets the same by default. Color
+follows the terminal. `--color never` turns it off, and so does the variable
+`NO_COLOR`, even with `--color always`.
 
 Use `--json` for programs. It has the fields of the [record format](#record-format) without the
 ID, optional values as null, normalized UTC time with nine fractional digits, the complete text
 and a boolean late field. Only routed rows add `sender` (equal to `role`),
 `recipient` and `handoff`. JSON is never wrapped or colored.
 
-## Streaming over SSH
+## Over SSH
 
-From a local terminal, allocate a remote terminal so resizing the window
-changes the width for the next entry. Earlier entries stay in scrollback.
+Ask for a remote terminal. New entries then fit the window, also after you resize it.
 
 ```text
 ssh -t host 'cluster-arc messages poem --follow -n 20'
 ```
 
-Without a terminal, request a width and color explicitly.
+Without one, say how wide the output should be and whether you want color. The width includes the
+indentation and is 100 if you only ask for color.
 
 ```text
 ssh host 'cluster-arc messages poem --follow -n 20 --width 120 --color always'
 ```
 
-Automatic sizing leaves one column free for terminal wrapping. `--width`
-sets the total column budget, including indentation (minimum 6). An unknown
-terminal size or forced color over a pipe defaults to 100 columns. `--plain`
-and `--json` ignore the width. Terminal fonts can disagree on some Unicode
-character widths.
-
-An authorized job owner can use a separate, compatible reader without
-upgrading the job. From a trusted source directory, run
-`python3 -EBS -m cluster_arc messages /path/to/job -n 20 -f`. The reader
-opens the journal read-only, checks its chain and uses the existing visible
-projections. It needs the same event and packet formats. It never loads the
-job adapter or takes a driver lock. Leave journal recovery to the owning
-runtime. Use the site's authorized viewer for site-specific desk routing.
+The viewer only reads. It needs neither the adapter nor the version that a job is pinned to, as long
+as it knows the events. From a checkout, run `python3 -EBS -m cluster_arc messages JOB`. If SQLite
+reports that the journal needs recovery, the job owner can run `cluster-arc status JOB` to let
+SQLite recover it. For other read-only errors, check the database path and access to the file
+and its directory.
 
 ## Ordering and repeats
 

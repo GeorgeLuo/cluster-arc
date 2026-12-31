@@ -35,7 +35,7 @@ class Turn:
     folder: Path            # private evidence of this attempt, with the turn as request.json
     work: Path              # shared working directory
     inbox: Path             # JSON Lines, what arrives for this attempt while it runs
-    history: dict | None = None  # one read-only file for a long first-prompt handoff
+    history: dict | None = None     # a file that a new agent has to read first, if its log is long
 
 
 class Inbox:
@@ -176,20 +176,21 @@ class Adapter:
         raise Hold("This adapter cannot confirm that a conversation is free")
 
     def check_profile(self, role, profile):
-        """Reject an unsupported replacement before the swap. No calls or side effects."""
+        """Raise Hold if a new agent could not run with this profile. Do not call anyone for it."""
 
     def session_log(self, role, session, position):
-        """Optionally export visible messages through exactly this verified position.
+        """Export the visible messages of a conversation, exactly up to this position.
 
-        Return a dict with session, position and chronological messages (speaker, kind, text).
-        None selects the journal projection for a conversation begun in this job.
+        Return a dict with session, position and messages in their order, each with
+        speaker, kind and text. With None, the log is made from the journal. That needs a
+        conversation that began in this job.
         """
 
     def history_path(self, role, profile, path):
-        """Name the absolute path where this worker can read just this file.
+        """Say where an agent with this profile can read the file at path, as an absolute path.
 
-        Called at swap and again before delivery. A sandbox adapter must also expose
-        and check the read-only file in run before submitting the turn.
+        This is asked at the swap and again before the request goes out. If agents run in a
+        sandbox, run has to make the file readable there before it sends anything.
         """
         raise Hold("This adapter cannot deliver a long session log")
 
@@ -232,6 +233,9 @@ def outcome(value, turn):
 class Files(Adapter):
     """Leave the request to an outside worker, who answers it with a return.json."""
 
+    def history_path(self, role, profile, path):
+        return str(path)    # Whoever reads the request here can read this as well.
+
     def run(self, turn, say):
         return Running()
 
@@ -257,7 +261,7 @@ class Command(Adapter):
     """
 
     def history_path(self, role, profile, path):
-        return str(path)   # The trusted program runs locally as this user.
+        return str(path)    # The program runs as this user.
 
     def check_profile(self, role, profile):
         argv = profile.get("command")

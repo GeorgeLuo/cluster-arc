@@ -10,7 +10,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 
 from .checks import pin
-from .records import Hold, canonical, decode, now, private, require, sha, syncdir
+from .records import Hold, Pending, canonical, decode, now, private, require, sha, syncdir
 
 EMPTY = {"phase": "empty"}
 
@@ -21,9 +21,15 @@ def _intact():
     try:
         yield
     except sqlite3.DatabaseError as exc:
-        if getattr(exc, "sqlite_errorname", "").startswith(
-                ("SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_ERROR")):
+        name = getattr(exc, "sqlite_errorname", "")
+        if name.startswith(("SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_ERROR")):
             raise Hold("Damaged journal file. Restore the original") from exc
+        if name in ("SQLITE_READONLY_ROLLBACK", "SQLITE_READONLY_RECOVERY"):
+            raise Pending("SQLite needs write access to recover the journal. "
+                          "Have the job owner open it with a command such as status") from exc
+        if name.startswith("SQLITE_READONLY"):
+            raise Hold("SQLite reports a read-only journal. Check the database path "
+                       "and access to the file and its directory") from exc
         raise
 
 

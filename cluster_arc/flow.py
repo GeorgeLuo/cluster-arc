@@ -98,7 +98,7 @@ class Flow(Asks):
         check(plan)
         step = s["plan"]["steps"].get(s["phase"])
         require(not step or s["phase"] in plan["steps"], "Keep the current step")
-        require(not s["active"] or plan["steps"][s["phase"]] == step,
+        require(not s["active"] or plan["steps"].get(s["phase"]) == step,
                 "The current step has an unfinished turn")
         return s
 

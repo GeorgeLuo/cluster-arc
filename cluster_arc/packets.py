@@ -95,6 +95,18 @@ def read_plan(text, code):
     return tasks, notes, until
 
 
+def commentary(text, code):
+    """What a lead wrote besides its plan, which starts with the first task or note."""
+    kept = []
+    for row in text.split("\n"):
+        section = _SECTION.fullmatch(row.strip(_DECORATION))
+        if section and section[3] == code:
+            break
+        if not _match(_UNTIL, row, code):
+            kept.append(row)
+    return "\n".join(kept).strip("\n")
+
+
 def check_plan(choice, tasks, notes, reserved, busy):
     """Raise the reason why a lead's plan cannot be carried out, in words for the lead."""
     if choice == "wait" and tasks:
@@ -140,6 +152,11 @@ def follow_up(job, s, turn, lead, notes):
     return _join(lead, steering(job, s, notes),
                  answer_format(job.kind, job.rules.choices(s, turn), reply_code(turn))
                  or "Give the complete final answer when you are done.")
+
+
+def with_notes(job, s, text, notes):
+    """A request that was written but has not gone out, with the notes that came since."""
+    return _join(text, steering(job, s, notes)) if notes else text
 
 
 def takeover(job, s, turn, notes):
@@ -232,6 +249,9 @@ def _arbiter(job, s, choices):
         parts.append("## Goal\n\n" + packet.document("goal", s["goal"], "inputs/goal.md"))
     if s["phase"] == "review":
         stop = s["stops"][-1]
+        if "arbiter" not in s["sessions"]:
+            parts += [f"## What the lead was asked in round {s['round']}",
+                      packet.report("dispatch", s["dispatches"][-1])]
         parts += [f"## Round {s['round']} ended with {stop['choice']}", EVIDENCE,
                   packet.report("lead report", stop), *_reports(packet, s)]
     else:
@@ -246,7 +266,7 @@ def _reports(packet, s, workers=None):
         yield packet.report(f"report of {worker} ({turn['choice']})", turn, limit=12 << 10)
 
 
-def _seen(s, worker):
+def seen(s, worker):
     """Whether the lead has answered a request that already had this report."""
     last = s["latest"].get("lead")
     return "lead" in s["sessions"] and last and last["opened"] > s["latest"][worker]["ended"]
@@ -262,13 +282,19 @@ def _lead(job, s, choices):
     if waiting:
         parts.append("These workers bring a conversation from earlier work: " + ", ".join(waiting)
                      + ". Use the same name to go on with one of them.")
-    seen = [worker for worker in s["reports"] if _seen(s, worker)]
-    new = [worker for worker in s["reports"] if worker not in seen]
+    blank = sorted(s["turns"].keys() - s["sessions"].keys() - s["active"].keys() - {*CONTROLLERS})
+    if blank:
+        logs = s.get("replacements", {})
+        parts.append("These workers begin a new conversation with their next task and remember nothing: " + ", ".join(
+            worker + (" (a new agent, who gets a log of the seat)" if logs.get(worker) else "")
+            for worker in blank) + ". Give them all they need to know.")
+    known = [worker for worker in s["reports"] if seen(s, worker)]
+    new = [worker for worker in s["reports"] if worker not in known]
     if new:
         parts += ["## Returned work", EVIDENCE, *_reports(packet, s, new)]
-    if seen:
+    if known:
         parts.append("You have already seen the last reports of " + ", ".join(
-            f"{worker} ({s['latest'][worker]['file']})" for worker in seen) + ".")
+            f"{worker} ({s['latest'][worker]['file']})" for worker in known) + ".")
     if s["active"]:
         parts.append(f"Still at work: {', '.join(sorted(s['active']))}. They cannot take a new task before "
                      "you have seen their report. To tell one of them something, add the line "

@@ -16,8 +16,8 @@ command note job [--expect] role [--turn] [--id]
 command steer job [--expect] role [--turn] [--id]
 command notes job [role] [--id]
 command clear job [--expect] note reason
-command configure job [--expect] plan
-command swap job [--expect] role profile [--resume] [--include-inputs]
+command configure job [--expect] [plan]
+command swap job [--expect] role profile [--history] [--include-inputs]
 command effort job [--expect] role [level] [--reset]
 command upgrade job [--expect] [--adapter] [--check] [--review]
 command settle job [--expect] role [--check]
@@ -35,7 +35,7 @@ command admit job [--expect] role
 command retire job [--expect] role reason
 command receive job file
 prints check: adapter changes checkpoint driver installed paused receipt release review
-prints log: at attempt choice effort event include_inputs key notes partial profile receipt resume role seq sha256 source steer turn workers
+prints log: at attempt choice effort event history key notes profile receipt role seq steer turn workers
 prints notes: about at by note receipts role state steer text turn turns
 prints status: active approval driver finished job kind last members open_notes paused phase questions receipt release replacements reports round seq state step stopped waiting_for work worker_efforts worker_profiles
 prints usage: meters roles
@@ -70,7 +70,7 @@ cluster_arc.Job.note(role, body, *, key=, turn=)
 cluster_arc.Job.steer(role, body, *, key=, turn=)
 cluster_arc.Job.clear(note, reason)
 cluster_arc.Job.configure(plan)
-cluster_arc.Job.swap(role, profile, *, resume=, include_inputs=)
+cluster_arc.Job.swap(role, profile, *, history=, include_inputs=)
 cluster_arc.Job.effort(role, level)
 cluster_arc.Job.upgrade(adapter=, *, check=, review=)
 cluster_arc.Job.decide(choice, body)
@@ -142,6 +142,7 @@ records.directory(path)
 records.put(path, data, *, mode=, change=, create_only=)
 records.copy(source, target, *, mode=)
 records.holds(stream, path)
+records.claim(stream)
 records.exclusive(path, *, wait=)
 records.busy(path)
 records.scan(root, ignore=)

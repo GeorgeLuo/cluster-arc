@@ -89,14 +89,9 @@ place at a new desk. Your adapter has to support
 
 For a lead and its existing workers, set `"arbiter": null` in the team's roles
 and use [operator dispatch and approval](teams.md#take-the-arbiters-seat).
-Carry the lead and each retained worker by name. Set their future
-[worker efforts](teams.md#set-a-workers-effort) in the destination plan.
-Leave a new worker out of `--carry` and have the lead assign its name when needed.
-
-An adapter can give a copy a different handle. For an exclusive move that must
-keep the same identities, verify the actual handles and positions under the
-adapter's writer locks. Retire the source desk seats before the target runs.
-If exclusive continuity cannot be established, stop before dispatch.
+Carry the lead and each worker by name. A worker that is new does not need to be
+named. Two jobs must never write to the same conversation, so if your adapter does not make
+a real copy, `retire` the member at the desk before the team runs.
 
 ## Bring a conversation along
 
@@ -121,74 +116,59 @@ prepares it as its last act under the old controller.
 up again. Its answers stay readable. The member can return with `enroll` and
 `admit`.
 
-## Replace a seat
+## Give a seat to another agent
 
-`cluster-arc swap JOB ROLE PROFILE.json` replaces one idle occupant of a
-paused job. Use it for a named worker, a lead, an agent arbiter, a persistent
-flow role or an open desk member with a retained conversation. The role name
-stays the same. The next actual task or question opens a **new conversation**,
-even for the same model. Swap itself sends nothing.
-
-For example, replace the writer of the demo team above. Stop if the receipt
-or role differs from the one you reviewed.
+A seat can change hands while everything else in the job stays as it is. `swap` gives the seat of
+one role to another model, or to a fresh conversation with the same one. The role keeps its name,
+its instructions and its place in the job. The new agent starts a new conversation with its next
+turn, and remembers nothing.
 
 ```sh
+echo '{"provider": "other", "model": "illustrator", "effort": "high"}' > target.json
 cluster-arc drain poem
-cluster-arc verify poem
-receipt=$(cluster-arc status poem | python3 -c 'import json,sys; print(json.load(sys.stdin)["receipt"])')
-echo '{"provider":"other","model":"illustrator","effort":"high"}' > target.json
-cluster-arc swap poem writer target.json --expect "$receipt" --resume
-cluster-arc log poem --role writer -n 1
+cluster-arc swap poem writer target.json --history --include-inputs
 cluster-arc resume poem
 echo "What remains to be checked?" | cluster-arc ask poem writer --id recheck
-cluster-arc verify poem
 ```
 
-Omit `--resume` for a clean start. The current job's ordinary instructions,
-reports and routing still apply. Check `cluster-arc notes JOB ROLE` first.
-Open standing notes belong to the seat and can appear in the new task even
-without history. Clear any that should end with the old occupant.
+The file has the complete profile that your adapter needs, not only what changes. `status`
+shows profiles, so keep secrets out of them. The role must not have an open turn, so `drop` one
+that is not going to finish.
 
-Give the **complete** new profile including
-`model` and any provider, effort and options the installed adapter requires.
-Only use trusted settings. Profiles are visible in job records and may select
-an executable. Never include secrets or native session handles.
+* **You can correct the choice.** Until the new agent has answered for the first time, another
+  `swap` takes the place of the last one. If its first turn is held because the profile does not
+  work, `drop` that turn and swap again.
+* The old conversation and its answers stay on record. A report that the lead has not read yet
+  is still read.
+* A lead is told which of its workers remember nothing, so that it gives them all they need.
+* The backup, the effort and the named profiles of a desk member belong to the old agent, and
+  go with it.
+* Open notes belong to the role, so the new agent gets them. `clear` those that were meant for the
+  old one. A steer that waits has to be read or cleared first.
 
-* The old conversation, attempts, answers, usage and reports stay in the archive.
-  The outgoing backup, effort override and desk profile aliases do not transfer.
-  The desk gets a single `default` profile. The other seats keep their settings.
-* Drain releases the driver. It cannot resolve an issued, held, running or limited
-  turn, or a pending question. Finish or resolve these for the seat first.
-  A swap cannot take back the predecessor's unread report. The lead can still read it.
-* Inspect `status` under `replacements` until the adapter proves a new conversation.
-  `last` continues to show the actual last result. A stale receipt or another swap
-  before first use is refused. After a disconnect check `log` before proceeding.
+Any role with a conversation can be swapped, except a flow role that starts fresh on every step
+anyway. Before its first turn, a role changes its profile with
+[`configure`](teams.md#change-the-plan), and a desk member with `enroll`.
 
-### What the replacement reads
+### What the new agent gets to read
 
-`--resume` freezes a chronological log of the immediate predecessor at the
-swap receipt. The first prompt asks the agent to resume from that historical
-evidence and marks the current assignment separately. This works across
-providers without importing a session. It does not recreate private model state.
+Without `--history`, it gets its next request and nothing else.
 
-By default Arc produces a **partial** journal projection. It can include
-addressed assignments and dispatches, flow tasks, delivered lead notes, routed
-returns, sealed visible progress, interim answers, decisions and results.
-It excludes unrelated seats, internal packets, raw provider logs, tools and
-private reasoning. It marks withheld inputs and old, unsealed progress.
-Messages in a mutable viewer feed alone are insufficient.
+With `--history`, there is a log before that request. It shows what the old agent was asked, its
+visible progress, its answers and decisions, and work that ended without an answer. The log is
+frozen at the swap and covers the agent that you replace, not the ones before it. It only has what
+was said to that agent and by it, without tools or private reasoning.
 
-Questions, operator notes, goals and operator dispatches are private by default.
-Add `--resume --include-inputs` **only** when authorized to share those inputs
-for this conversation with the replacement provider. For a desk this is often
-necessary. Arc refuses an answer-only log, unsafe content, missing sealed
-evidence or a log with no outcome. Sensitive-text detection is a backstop,
-so review the intended disclosure first. `status` and `log` show the source,
-log digest, whether it is partial and whether sharing operator inputs was authorized.
+**Your own inputs are private.** Questions, notes, the goal and your dispatches are left out and
+marked, unless you add `--include-inputs`. If that leaves nothing that says what the agent was
+asked, as at a desk, the swap is refused. An answer can still quote you. A message that looks like
+it has a secret in it is withheld, but do not rely on that.
 
-Carried or admitted conversations require a [verified adapter export](adapters.md#replacement-history).
-A long log needs a readable file. Arc stops if it cannot provide one.
-An unsent retry gets the same prompt. A continuation after confirmed intake
-gets no second copy. A hold still needs normal [recovery](recovery.md).
-If you drop an attempt before any conversation was bound, the next real
-task still gets the frozen log.
+`status` lists new agents who have not had a turn yet under `replacements`, with the source of the
+log and whether it is `partial`. A log from the journal always counts as partial, because an
+agent sees more than the journal keeps.
+
+* A conversation that was carried or admitted began elsewhere. Its history needs an adapter that
+  can [export it](adapters.md#support-a-change-of-agents).
+* A log of more than 48 KiB is passed as a file. If the new agent cannot read it when its turn
+  goes out, the turn is held and `status` says why.

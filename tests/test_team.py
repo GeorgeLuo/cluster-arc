@@ -337,6 +337,35 @@ class Running(JobTest):
         self.assertIn(b"Round 1 ended with stop", arbiter.prompt)
         self.assertEqual(job.state()["round"], 2)
 
+    def test_the_lead_learns_which_workers_remember_nothing(self):
+        """It would go on writing tasks that lean on a conversation which is gone."""
+        job = self.job(plan(TEAM, roles__arbiter=None), {
+            ("lead", 1): done("assign", workers=("ann", "bob", "cid")), ("lead", 3): done("assign", workers=("ann",))})
+        job.decide("dispatch", b"Begin.")
+        job.run()
+        job.pause()
+        job.swap("ann", {"model": "new"}, history=True, include_inputs=True)
+        job.swap("bob", {"model": "new"})
+        job.resume()
+        job.decide("dispatch", b"Go on.")
+        job.run()
+        _, before, told, after = (turn.prompt.decode() for turn in self.agents.of("lead"))
+        self.assertNotIn("remember nothing", before)
+        self.assertIn("remember nothing: ann (a new agent, who gets a log of the seat), bob. Give them all", told)
+        self.assertIn("remember nothing: bob. Give them all", after)
+
+    def test_a_new_arbiter_reads_what_the_lead_was_asked(self):
+        job = self.job(TEAM, {("arbiter", 1): done("dispatch", "Two lines, no rhymes.")})
+        while job.state()["phase"] != "review":
+            job.run(once=True)
+        job.pause()
+        job.swap("arbiter", {"model": "new"})
+        job.resume()
+        self.assertEqual(job.run()["phase"], "approved")
+        prompt = self.agents.of("arbiter")[1].prompt
+        for part in (b"The goal.", b"What the lead was asked in round 1", b"Two lines, no rhymes.", b"From writer."):
+            self.assertIn(part, prompt)
+
     def test_a_plan_can_change_between_turns(self):
         job = self.job(TEAM)
         job.run(once=True)

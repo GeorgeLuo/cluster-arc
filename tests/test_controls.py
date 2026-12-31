@@ -67,7 +67,7 @@ class Notes(Controls):
         job.run()
         self.assertEqual([(turn.number, turn.attempt) for turn in self.agents.of("author")
                           if b"Only the first." in turn.prompt], [(1, 2)])
-        self.assertEqual((self.shown("one")["state"], self.shown("one")["about"]), ("closed", "by author"))
+        self.assertEqual((self.shown("one")["state"], self.shown("one")["about"]), ("read", "in turn 1, which it was for"))
         self.assertEqual(len(job.state()["notes"]), 1)
 
     def test_a_note_to_a_turn_that_is_given_up_ends_with_it(self):
@@ -96,7 +96,7 @@ class Notes(Controls):
                          [["recorded"], ["recorded", "sent"], ["read", "recorded", "sent"]])
         kinds = {row["receipt"]: row["event"] for row in views.log(job)}
         self.assertEqual({mark: kinds[receipt] for mark, receipt in seen[-1]["receipts"].items()},
-                         {"recorded": "note", "sent": "continue", "read": "settle"})
+                         {"recorded": "note", "sent": "start", "read": "settle"})
 
     def test_a_lost_acknowledgement_is_not_taken_for_a_yes(self):
         """The adapter passed the note on, but the agent never confirmed it. So it is read again."""
@@ -283,8 +283,8 @@ class Questions(Controls):
                 then=lambda turn: Continue("r", turn.profile, heard=["date"]))
         s = job.run()
         self.assertEqual([item["status"] for item in s["asks"].values()], ["interrupted", "answered"])
-        self.assertEqual((self.shown("date")["state"], self.shown("stop")["state"]), ("closed", "interrupted"))
-        self.assertIn("read", self.shown("date")["receipts"])
+        self.assertEqual((self.shown("date")["state"], self.shown("stop")["state"]), ("read", "interrupted"))
+        self.assertEqual(sorted(self.shown("date")["receipts"]), ["closed", "read", "recorded"])
         self.assertNotIn(b"Mind the date.", self.agents.calls[1].prompt)
 
     def test_a_note_that_waits_is_a_reason_to_go_on(self):

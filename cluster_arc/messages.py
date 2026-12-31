@@ -20,6 +20,7 @@ import unicodedata
 from . import layout, packets
 from .job import _JobFiles
 from .journal import Journal
+from .records import Pending
 from .streams import JsonLines, names
 from .turns import code
 
@@ -51,18 +52,22 @@ _SENSITIVE = re.compile(
 )
 
 
+_CONTROLS, _CREDENTIAL = "[terminal control content withheld]", "[possible credential withheld]"
+WITHHELD = {_CONTROLS, _CREDENTIAL}     # what stands for a text that is not shown at all
+
+
 def visible_text(text):
     """Sanitize the single explicit text field before caching or displaying it."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("empty message")
     text = text.replace("\r\n", "\n")
     if "\x1b" in text or "\r" in text or "\x9b" in text:
-        return "[terminal control content withheld]"
+        return _CONTROLS
     clean = "".join(c if c in "\n\t" or unicodedata.category(c) not in
                     {"Cc", "Cs", "Cf", "Zl", "Zp"} else "\ufffd" for c in text)
     if _SENSITIVE.search(clean) or _SENSITIVE.search(
             "".join(c for c in clean if c != "\ufffd")):
-        return "[possible credential withheld]"
+        return _CREDENTIAL
     return clean
 
 
@@ -239,12 +244,17 @@ def place(job, turn):
                 turn=turn["number"], segment=segment if _LABEL.fullmatch(segment) else None)
 
 
-def _task(job, before, worker, task):
-    """The journal pins the whole packet, even for a tool-based assignment.
+def assignment(job, before, data, worker):
+    """The task that a lead gave a worker, from the event that settled the lead's turn.
 
-    Rebuild both sides of the task slot at the issuing head. Never display a
-    packet, or guess where it starts or ends by searching the saved prompt.
+    The evidence has it on its own. Earlier versions only kept the request around it, so the
+    rest of that request is composed again. If the job has moved since, or the wording has
+    changed, the task stays unknown. Nobody gets to see a packet, or a guess at its borders.
     """
+    kept = job.objects.load(data["evidence"]).get("tasks")
+    if kept:
+        return kept[worker]
+    task = data["tasks"][worker]
     template, notes = packets.worker_request(job, before, worker, "\0")
     if notes != task["notes"] or template.count("\0") != 1:
         return None
@@ -258,22 +268,22 @@ def _task(job, before, worker, task):
 
 
 def routes(job, row, before, after):
-    """Only the lead's actual, addressed handoffs. Also used for a seat's history."""
+    """What a lead handed to whom, if it really went out."""
     routed = {}
     for worker, task in row["data"].get("tasks", {}).items():
         # A stop while the lead was deciding can suppress the whole assignment.
         issued = after["active"].get(worker)
         if (issued and issued["kind"] == "work" and issued["opened"] == row["seq"]
                 and issued["task"] == task["request"]):
-            routed["assignment", worker] = _task(job, before, worker, task)
+            routed["assignment", worker] = assignment(job, before, row["data"], worker)
     for worker, key in row["data"].get("told", {}).items():
         if worker in before["active"]:  # A worker that already returned cannot hear it.
             routed["note", worker] = job.objects.read(key).decode()
     return routed
 
 
-def _intro(report, turn, routes):
-    """Keep lead commentary, without repeating an exact inline plan under it."""
+def intro(report, turn, routes):
+    """What a lead says besides its plan, if every part of the plan appears on its own."""
     reply = code(turn)
     try:
         tasks, notes, _ = packets.read_plan(report, reply)
@@ -283,19 +293,11 @@ def _intro(report, turn, routes):
             **{("assignment", role): body for role, body in tasks.items()},
             **{("note", role): body for role, body in notes.items()}}:
         return report
-    lines = []
-    for line in report.split("\n"):
-        clean = line.strip(packets._DECORATION)
-        section = packets._SECTION.fullmatch(clean)
-        if section and section[3] == reply:
-            break
-        if not packets._match(packets._UNTIL, clean, reply):
-            lines.append(line)
-    return "\n".join(lines).strip("\n")
+    return packets.commentary(report, reply)
 
 
 class _Observer(Journal):
-    """Follow new commits, leaving even crash recovery to the job owner."""
+    """Follow new commits and write nothing, not even to repair the file after a crash."""
 
     _mode = "ro"
 
@@ -334,13 +336,12 @@ class JobMessages:
     def _plan(self, row, receipt, s, turn, report):
         routed = routes(self.job, row, self.state, s)
         where = place(self.job, turn)
-        intro = _intro(report, turn, routed) if routed else report
-        has_intro = bool(intro.strip())
-        if has_intro:
-            yield Message(receipt, row["utc"], phase="final", text=intro, **where)
+        said = intro(report, turn, routed)
+        if said.strip():
+            yield Message(receipt, row["utc"], phase="final", text=said, **where)
         for (kind, worker), body in routed.items():
             yield Handoff(f"{receipt}:{kind}:{worker}", row["utc"], **where,
-                          phase="message" if has_intro else "final",
+                          phase="message" if said.strip() else "final",
                           text=body or "[assignment text unavailable]",
                           handoff=kind, recipient=worker)
 
@@ -451,7 +452,7 @@ def display(source, args, *, out=None, err=None, wait=_attached):
         while True:
             try:
                 snapshot = source()
-            except (OSError, ValueError, OverflowError):
+            except (OSError, ValueError, OverflowError, Pending):
                 snapshot = Snapshot(issues=Counter({"unavailable-source": 1}))
             if getattr(args, "handoffs", False):
                 snapshot.messages = [msg for msg in snapshot.messages if isinstance(msg, Handoff)]

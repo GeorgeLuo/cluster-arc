@@ -146,6 +146,12 @@ class Resolution(unittest.TestCase):
                 self.assertEqual(self.resolved("later"), at("low"))
                 m.limit("writer")
 
+    def test_a_controller_is_pointed_to_the_right_command(self):
+        m = self.machine({"writer": "low"})
+        for role in ("lead", "arbiter"):
+            with self.assertRaisesRegex(Hold, f"profile of the {role} with swap or configure"):
+                m("configure", role=role, effort="high")
+
     def test_invalid_or_mixed_controls_are_refused(self):
         m = self.machine({"writer": "low"})
         before = copy.deepcopy(m.s)

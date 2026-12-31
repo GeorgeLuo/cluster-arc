@@ -7,7 +7,7 @@ writer is gone. Retiring a member gives the conversation up again.
 from .asks import Asks
 from .checks import count, fields, name, pin, settings
 from .records import require
-from .turns import without
+from .turns import SWAPPED, without
 
 SAMPLE = {
     "kind": "desk",
@@ -87,7 +87,7 @@ class Desk(Asks):
         """Add a member, let a retired one return, or change the profiles of a present one."""
         fields(d, ("role", "member"))
         role, member = name(d["role"]), d["member"]
-        require(role not in s.get("replacements", {}), "A pending replacement keeps its profiles")
+        require(role not in s.get("replacements", {}), SWAPPED.format(role))
         check_member(member)
         seat = s["roster"].get(role)
         if not seat or seat["status"] == "retired":
@@ -115,8 +115,9 @@ class Desk(Asks):
         pin(d["evidence"])
         seat = s["roster"].get(d["role"])
         require(seat and seat["status"] != "retired", "No such member")
-        require(d["role"] not in s.get("replacements", {}), "A replacement is awaiting its first turn")
         require(d["role"] not in s["active"], "Settle this member's question first")
+        if d["role"] in s.get("replacements", {}):
+            s = s | dict(replacements=without(s["replacements"], d["role"]))
         return s | dict(roster=s["roster"] | {d["role"]: seat | dict(status="retired")})
 
     @staticmethod

@@ -12,13 +12,12 @@ Install each version in a directory of its own and leave the old one in place. H
 `cluster-arc status JOB` shows the `release` that the job is pinned to. A driver with other
 code refuses to start.
 
-## Check the selected source before launch
+## Make sure that the right build runs
 
-A new job will pin whichever build it imports, even a fallback installation.
-Use `cluster_arc.adapters.check_deployment` when a launcher must run a particular
-reviewed export. At review time, put the following record **outside** a clean source
-directory. Use absolute paths. `runtime` is the intended installed `cluster_arc`
-package directory, which can be separate from the export.
+A new job is pinned to whatever build creates it, even if that is an old copy which Python happened
+to find first. If only one reviewed build may run, let your adapter check that. The check compares
+three things, which are a clean export of the source, the installed package, and a record of the
+two that you made when you reviewed them.
 
 ```python
 # select_build.py
@@ -33,11 +32,10 @@ put(record, dict(source=str(source), tree=digest(scan(source)), runtime=str(runt
 print(hashfile(record))
 ```
 
-Keep the printed SHA-256 with the independent approval. Supply it from a trusted
-launcher or pin it in the reviewed adapter. Never recompute it from the current
-selection at launch. Check before starting a driver and again in the process that
-will send each turn, including retries and resumes. For example, install this
-adapter next to `selection.json` with the approved value filled in.
+Run it as `python3 select_build.py SOURCE PACKAGE RECORD` with absolute paths. `PACKAGE` is the
+installed `cluster_arc` directory. Keep the record outside the source, and the printed SHA-256 with
+your approval. Whoever starts drivers has to get that number from the approval and never from the
+record itself. This adapter checks before it starts a driver, and again before each turn.
 
 ```python
 # guarded.py
@@ -60,13 +58,10 @@ class Adapter(Command):
         return super().run(turn, say)
 ```
 
-The check raises `Hold` on a missing or changed selection, changed source,
-different import directory or different package files. It compares the export's
-`records.scan` digest (including executable bits, excluding `__pycache__`) and its
-`cluster_arc/*.py` files against the installed release on disk. Use a link-free
-export and keep both trees and the selection immutable through launch. The caller
-still has to trust the interpreter, imports and approval process. The check cannot
-authenticate code already running in memory.
+A turn is held if the record, the source, the installed files or the place that Python imported them
+from is not what you approved. The source may not contain links, and executable bits count. Leave
+all three alone while jobs run. The check trusts Python itself and whoever approved the build. It
+looks at files, so it cannot tell what a process loaded before they changed.
 
 ## Move a job to new code
 
@@ -96,6 +91,10 @@ $ new/bin/cluster-arc resume poem
 If you lost the output of `upgrade --review`, repeat it. It takes effect once. The journal
 keeps the review, and `JOB/objects` has what it stands for.
 
+Jobs of version 0.4.0 need this step before you can use `steer`, `swap` or `effort`. If such a job
+has just been told to `retry` a turn that a provider had refused, let that turn finish first. What
+0.4.0 has queued goes out without a second look at its evidence.
+
 A new adapter is an update as well. Pass its path with `--adapter`.
 
 ```sh
@@ -111,8 +110,9 @@ cluster-arc resume note
 ## Go back
 
 Going back is the same procedure with the versions exchanged. The work that the new
-version did stays. If it recorded something that the old version does not know, the old
-one refuses to read the job. Then stay with the new version, or repair it.
+version did stays. If it recorded something that the old version does not know, such as a
+steer or a swap, the old one refuses to read the job. Then stay with the new version, or
+repair it.
 
 Never restore an older copy of a job to undo an update. It would not know which turns
 were already paid for.

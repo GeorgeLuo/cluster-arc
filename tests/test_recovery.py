@@ -1,5 +1,6 @@
 """An operator settles, retries or drops an attempt that nobody can explain."""
 import unittest
+from unittest.mock import patch
 
 from cluster_arc import Continue, Done, Hold, Limited, Pending, Running, Unsent, views
 from cluster_arc.records import exclusive
@@ -188,6 +189,95 @@ class Held(JobTest):
         job.retry("reviewer", confirmed="Asking twice is harmless here")
         job.run()
         self.assertEqual(job.answer(key), "From reviewer.")
+
+
+class NotSentYet(JobTest):
+    def test_a_turn_that_has_not_started_can_be_dropped(self):
+        """The cheapest moment to change your mind. It used to need a paid attempt first."""
+        job = self.job(TEAM, {("lead", 1): lambda turn: (job.pause(), done("assign", workers=("ann", "bob"))(turn))[1],
+                              ("lead", 2): done("assign", workers=("ann",))})
+        self.assertEqual(job.run()["active"]["ann"]["status"], "issued")
+        job.note("ann", b"For this one.", key="this", turn=1)
+        s = job.drop("ann", "The task is wrong")
+        self.assertEqual((s["missing"], sorted(s["active"]), s["notes"]["this"]["closed"]["by"]),
+                         (["ann"], ["bob"], "operator"))
+        job.resume()
+        self.assertEqual(job.run()["phase"], "approved")
+        self.assertIn(b"did not finish: ann", self.agents.of("lead")[1].prompt)
+        self.assertEqual(len(self.agents.of("ann")), 1)
+        self.assertTrue(views.verify(job)["verified"])
+
+    def test_its_conversation_is_where_it_was(self):
+        job = self.job(DESK, {"reviewer": done(position={"end": 7})})
+        job.ask("reviewer", b"One?")
+        job.run()
+        job.pause()
+        key, _ = job.ask("reviewer", b"Two?")
+        job.drop("reviewer", "Never mind")
+        self.assertRaisesRegex(Hold, "dropped", job.answer, key)
+        job.resume()
+        job.ask("reviewer", b"Three?")
+        job.run()
+        self.assertEqual([turn.position for turn in self.agents.calls], [None, {"end": 7}])
+
+    def test_drop_before_start_loses_to_a_driver_that_got_there_first(self):
+        job = self.job(DESK, {"reviewer": Running()}, {"reviewer": Running()})
+        job.ask("reviewer", b"One?")
+        driver, change = self.reopen(job), job.change
+
+        def start_first():
+            self.assertEqual(self.leave(driver)["active"]["reviewer"]["status"], "running")
+            return change()
+
+        with patch.object(job, "change", start_first), self.assertRaisesRegex(Hold, "changed"):
+            job.drop("reviewer", "Cancel before sending")
+        self.assertEqual(self.reopen(job).state()["active"]["reviewer"]["status"], "running")
+        self.assertNotIn("drop", self.kinds(job))
+
+    def test_a_driver_that_is_about_to_start_it_lets_it_go(self):
+        job = self.job(FLOW)
+
+        def meter(profile):     # This runs after the launch and before the start.
+            if not self.agents.calls and not dropped:
+                dropped.append(job.drop("author", "Too early"))
+
+        dropped, self.agents.meter = [], meter
+        self.assertEqual(job.run()["phase"], "done")
+        self.assertEqual([turn.number for turn in self.agents.of("author")], [2, 3])
+
+
+class BeforeTheSend(JobTest):
+    """An attempt can be held before it went out. Then the journal itself proves that it did nothing."""
+
+    def limited(self, turn):
+        return Limited(int(self.clock()), reset=int(self.clock()) + 60, session="a")
+
+    def test_a_retry_needs_no_word_once_the_reason_is_gone(self):
+        job = self.job(FLOW, {("author", 1, 1): self.limited}, {("author", 1, 1): Running()})
+        job.run()
+        self.assertIn("Attempt 1 was not over", views.status(job)["waiting_for"][0])
+        for confirmed in (None, "I looked"):
+            with self.assertRaisesRegex(Hold, "Attempt 1 was not over"):
+                job.retry("author", confirmed=confirmed)
+        self.assertRaisesRegex(Hold, "Use retry or drop", job.settle, "author")
+        self.agents.evidence[("author", 1, 1)] = self.limited
+        self.assertEqual(job.retry("author", check=True), dict(
+            role="author", attempt=job.state()["active"]["author"]["id"], evidence="unsent"))
+        job.retry("author")
+        self.assertEqual(job.run()["phase"], "done")
+        self.assertEqual([turn.attempt for turn in self.agents.of("author")], [1, 3, 1])
+        self.assertTrue(views.verify(job)["verified"])
+
+    def test_the_attempt_before_it_is_still_looked_at(self):
+        """The second attempt never went out. The first one ends after all, right before the third."""
+        job = self.job(FLOW, {("author", 1, 1): self.limited}, {("author", 1, 1): Running()})
+        job.run()
+        self.agents.evidence[("author", 1, 1)] = self.limited
+        job.retry("author")
+        self.agents.evidence[("author", 1, 1)] = done("ok", "It had worked.")
+        self.assertEqual(job.run()["active"]["author"]["status"], "held")
+        self.assertIn("Attempt 1 was not over", views.status(job)["waiting_for"][0])
+        self.assertEqual(len(self.agents.calls), 1)
 
 
 class Interrupt(JobTest):

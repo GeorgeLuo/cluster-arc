@@ -52,6 +52,7 @@ conversation.
 | `id`, `role`, `kind`, `number`, `attempt` | Which turn this is. `kind` is `step`, `decision`, `work` or `ask`. |
 | `work`, `folder` | The shared working directory, and a private one for this attempt. |
 | `inbox` | A file in `folder` where [notes and interrupts](#talk-to-a-running-agent) appear while the program runs. |
+| `history` | Only in the first request to [a new agent](#support-a-change-of-agents) that has to read a file first. |
 
 | Return field | Meaning |
 | --- | --- |
@@ -126,12 +127,11 @@ must not send anything. Writing `run` so that it ends with `inspect`, as here, m
 a crash at any point is explained by the same code. `turn.folder` is the place for
 evidence. It already contains the turn as `request.json`.
 
-The level names above belong to the example client. Translate the resolved
-`turn.profile` on **every** invocation, including resume. Check the old position
-against the last verified settings, then apply the new effort for this turn.
-Report the settings observed for this attempt. A missing or different effort
-holds the result. If the client cannot change effort in the same conversation,
-reject the request before sending. Never silently open a replacement.
+Use `turn.profile` on every attempt, also when a conversation goes on. The
+[effort of a worker](teams.md#set-a-workers-effort) can change from one task to the next, and the
+names of the levels are up to you. Report the settings that really ran. If they differ from the
+request, the turn is held. If your client cannot change a setting within a conversation, raise
+`Hold` before you send, and never open a new conversation instead.
 
 | Outcome | Meaning |
 | --- | --- |
@@ -153,6 +153,7 @@ Everything but `run` is optional.
 | `fork(role, session, position, target, new_role)` | Copy a conversation for `new_role` of the job in the directory `target`. Return the session and position of the copy. |
 | `adopt(role, session)` | Confirm that nobody else writes to a conversation, and return its position. |
 | `start(command, log)` | Start the driver in the background, for example as a system service. By default it is a detached process. |
+| `check_profile`, `history_path`, `session_log` | See [Support a change of agents](#support-a-change-of-agents). |
 
 `self.root` is the job directory and `self.storage` is private space for the adapter in it.
 An adapter can consist of several files. Import the ones next to it with
@@ -160,17 +161,15 @@ An adapter can consist of several files. Import the ones next to it with
 
 ## Try a tool before you send
 
-A listed tool may still be denied or wait for a prompt. If a turn depends on it,
-use a client that can exercise it **without a model call**. Run the check on each
-attempt, including resumes, with the same command, settings, working directory and
-permissions. Choose a harmless operation that leaves the conversation untouched.
+That a client lists a tool does not mean that it may use it. The call can be denied, or wait for
+somebody to confirm it. If a turn is worthless without a tool, try the tool first. This needs a
+client that can run a tool **without calling a model**. If yours cannot, there is no such check.
 
-Here the client's `--tool checksum` mode accepts a fresh challenge on standard input.
-It must use the same noninteractive tool dispatcher as a normal turn. If the client
-cannot do that without sending a prompt, stop before dispatch.
-It reports the actual `tool`, `input`, `output`, `profile`, `session`, `interactive`
-flag and completion `status`. The adapter must get those fields from the client.
-A listing, a log message or the requested settings alone cannot prove execution.
+`checks.exercise` makes up a new challenge for each attempt. You pass it to the client, with the
+same command, settings, directory and permissions as the turn will have, and return what the
+client says about the call. That is the `tool`, `input`, `output`, `profile`, `session`,
+`interactive` and `status`. Take all of them from the client, since your own settings prove
+nothing. In this example, the client has a mode `--tool checksum`.
 
 ```python
 # probed.py
@@ -201,30 +200,17 @@ class Adapter(Command):
         return super().run(turn, say)
 ```
 
-The timeout covers only the harmless call. `exercise` requires a completed,
-noninteractive result for this challenge and conversation with exactly the expected
-output. A failure holds the turn before the command adapter sends it. Fix the cause
-and use `retry` for a fresh check. A successful probe covers only this operation
-under the conditions just tested. See [the runnable offline client and tests](../tests/test_tool_probe.py).
+Only the expected output for this challenge, from a completed call that asked nobody, lets the turn
+go out. Otherwise it is held before anything is sent. Solve the cause and use `retry`, which tries
+the tool again. Choose a harmless call that leaves the conversation alone, and limit how long it
+may take. A check covers only what it tried. [The tests](../tests/test_tool_probe.py) have a
+client that you can run.
 
 ## Talk to a running agent
 
 You do not have to. A note that comes during a turn is sent as soon as the turn ends, and only
 the answer after it counts. If your agent can take input while it works, you can save that
 extra segment, and stop the agent without ending its program.
-
-A wrapper can expose [steering](teams.md#wake-a-waiting-lead) by passing
-`role`, the original bytes and a stable `key` to `Job.steer`. Pass `turn`
-only to require an active turn with that number. Use the ordinary driver
-and status and notes views. A waiting lead receives a standard request
-in its retained conversation, including the busy roster. Keep its ability
-to choose `wait` and address busy workers through the normal plan.
-
-For an active attempt, pass through inbox records exactly once by their
-IDs. Include an ID in `heard` only after verifying receipt in that conversation.
-A pipe write or transport acknowledgment alone is insufficient. When the
-client cannot take input live, let Arc handle the next segment. Preserve
-uncertain sends for inspection and hold the attempt if delivery is ambiguous.
 
 Whatever arrives for the attempt is added to `turn.inbox`, one JSON object on each line. A note
 looks like `{"id": "n3", "at": "…", "text": "Use the other file."}`. An interrupt has
@@ -290,8 +276,9 @@ class Adapter(cluster_arc.Adapter):
         """Nothing to do here. run finds the request in its inbox."""
 ```
 
-* Name a note in `heard` only if the client confirmed it before the turn ended. If the reply is
-  missing or unclear, leave the note out. The agent then reads it twice, which does no harm.
+* Name a note in `heard` only if the client confirmed it before the turn ended. That you could
+  write to the client confirms nothing. If the reply is missing or unclear, leave the note out.
+  The agent then reads it twice, which does no harm.
 * That a client accepts an interrupt does not mean that the turn was interrupted. It may finish
   first. Return `Continue` only if the end of the turn says so.
 * Send everything for the native turn that you started. Then nothing can reach the next one.
@@ -329,10 +316,10 @@ Copying the main file alone can silently drop the latest messages.
 
 ### Check a retained position
 
-Read the closed index before resuming, while holding the provider's lifecycle lock.
-No connection to the original files may remain open. Here the provider stores one
-integer position per session. Read only the private copy and use the result **after**
-the context exits. The exit check catches a change during the read.
+If another process can use a conversation too, compare its end with `turn.position` before you go
+on with it. A database in WAL mode may have the latest messages only in the log next to it, so read
+a private copy as above. Hold the provider's own lock meanwhile and have no connection to the
+original files open. This example has one integer position for each session.
 
 ```python
 # retained.py
@@ -354,12 +341,12 @@ def position(index, scratch, session):
     return checks.count(rows[0][0])
 ```
 
-After confirming exclusive custody, `adopt` can return
-`position(index, self.storage, session)`. Before sending, compare the new reading with
-`turn.position`. Stop if the position is unknown or differs. Record the new position in
-`Done` after the client closes. If both sidecars disappeared, even a valid main file can
-be stale. Initial admission then needs independent evidence of the correct boundary.
-See [the resume test](../tests/test_wal_resume.py) for a working desk example.
+Use the result only after the `with` block has ended without an error, because its end checks that
+nothing changed during the copy. `adopt` can return this position once it knows that the old
+writer is gone. `run` compares it with `turn.position` and raises if it differs or is unknown.
+After the client has closed, `Done` reports the new one. If both files next to the database are
+gone, its content may be old without looking so. Then you need another proof of where the
+conversation ends. [The tests](../tests/test_wal_resume.py) have a complete desk that works this way.
 
 ## Hand turns to people: `--adapter files`
 
@@ -384,23 +371,28 @@ The job is paused here so that it ends with this answer. If no answer is going t
 `cluster-arc interrupt JOB ROLE` withdraws the request. The turn is then held, and you can
 drop it or send it again.
 
-## Replacement history
+## Support a change of agents
 
-[Swapping a seat](members.md#replace-a-seat) leaves the job's adapter installed.
-Route by the complete `turn.profile` and honor `session=None` and `position=None`
-even if you have a cache keyed by role. Create a genuinely new conversation on
-first use. Report the observed profile, independent session and position.
-Reject unsupported settings before sending. Preserve the predecessor's store
-and use distinct handles across providers. An adapter upgrade is needed first
-if the existing adapter cannot do this. Never infer that a request was unsent.
-Implement `check_profile(self, role, profile)` to raise `Hold` for unsupported
-settings before a swap commits. Keep this check local and free of effects.
+After a [swap](members.md#give-a-seat-to-another-agent), the same adapter serves another agent in the
+same seat. If yours takes its settings from `turn.profile`, and starts a new conversation when
+`turn.session` is empty, there is nothing to add. If it keeps a client for each role, it has to let
+go of it when the profile changes.
 
-The optional read-only `session_log(self, role, session, position)` runs under
-the paused writer lock only for `--resume`. Return `None` for the built-in
-partial journal view of a local conversation. An adapter that owns a fuller
-log should verify the exact session and non-null end position against its
-sealed evidence and return the following shape in chronological order.
+Three optional methods help with it.
+
+| Method | Purpose |
+| --- | --- |
+| `check_profile(role, profile)` | Raise `Hold` if a new agent could not run with this profile. This is asked before the swap, so a mistake does not cost a turn. Do not call anyone for it. |
+| `history_path(role, profile, path)` | Return the absolute path at which an agent with this profile can read the file at `path`. This is asked for a log of more than 48 KiB, at the swap and again before the request goes out. If your agents run as the same user, return `path`. Without this method, a swap with such a long history is refused. |
+| `session_log(role, session, position)` | Export a conversation that did not begin in this job, or of which you have more than the journal. |
+
+If a log is passed as a file, the first request comes with `turn.history`. It has the `path` on this
+machine, the `location` that `history_path` returned, and the `sha256`. If your agents run in a
+sandbox, make this one file readable there, and check its digest from inside before you send.
+Never open up the whole `objects` directory. Leave the prompt as it is, since it already mentions
+the file.
+
+`session_log` returns the visible messages from the first instruction to exactly that position.
 
 ```json
 {
@@ -414,27 +406,7 @@ sealed evidence and return the following shape in chronological order.
 }
 ```
 
-Supply the full **visible** working conversation starting with its first
-instruction. Arc requires a shareable instruction followed by an outcome.
-Mark private questions and operator direction as `input`. Arc withholds them
-without `--include-inputs`.
-For a verified, transferable incoming task use `assignment`, `dispatch` or
-`note`. These are addressed handoffs, never a way to relabel operator inputs.
-Do not return raw requests, prior bootstrap logs, transcripts of other seats,
-credentials, tool traces or hidden reasoning. Raise `Hold` if provenance,
-completeness or disclosure is uncertain. The core checks the returned identity,
-position, message shape and visible text. The adapter owns source verification.
-
-Arc embeds up to 16 KiB of JSON Lines. Above that it pins the entire log
-(up to 64 MiB) as one private file. `history_path(self, role, profile, path)`
-must return the absolute path the replacement can read. Arc calls it at swap
-and rechecks it before sending. The local `command` adapter uses the file
-directly. Other integrations must explicitly support file delivery.
-
-For this first request only, `turn.history` (also `history` in command JSON)
-includes the host `path`, worker `location` and `sha256`. Map **only that
-file**, read-only, at the given location. Check the complete digest and actual
-read access inside the worker environment before sending. Never expose the
-object directory or rely on an inaccessible host path. Keep the mapping
-available for the attempt and its evidence for recovery. Pass `turn.prompt`
-unchanged and do not prepend history yourself.
+What the operator said has the kind `input`, and only goes to the new agent with `--include-inputs`.
+`assignment`, `dispatch` and `note` are for what another agent said to this one. Leave out raw
+requests, tools and hidden reasoning. An export with something that looks like a secret is refused.
+Return `None` to have the log made from the journal, and raise `Hold` if you cannot vouch for it.

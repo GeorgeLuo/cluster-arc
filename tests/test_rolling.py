@@ -155,7 +155,7 @@ class Rolling(JobTest):
         self.assertIn(b"Fixed line 7.", self.agents.of("lead")[-1].prompt)
         self.assertNotIn(b"Still searching.", self.agents.of("lead")[-1].prompt)
         row, = views.notes(job)
-        self.assertEqual((row["by"], row["role"], row["state"], row["turn"]), ("lead", "bob", "closed", 1))
+        self.assertEqual((row["by"], row["role"], row["state"], row["turn"]), ("lead", "bob", "read", 1))
         self.assertTrue(views.verify(job)["verified"])
 
     def test_a_note_that_comes_too_late_for_its_worker_says_so(self):
@@ -290,32 +290,88 @@ class Rolling(JobTest):
         self.assertEqual(job.run()["phase"], "approved")
         self.assertEqual((counts, len(self.agents.of("lead"))), ([1], 3))
 
-    def test_waiting_steer_cannot_cross_into_a_replacement_or_a_backup(self):
-        base = plan(TEAM, roles__lead__backup={"model": "other"})
-
-        def limited(turn):
-            return Limited(int(self.clock()), reset=int(self.clock()) + 1)
-
-        job = self.job(base, {("lead", 2, 1): limited, ("lead", 2, 2): done("wait")})
+    def test_whoever_changes_the_agent_decides_about_a_waiting_steer_first(self):
+        job = self.job(TEAM, {("lead", 2): done("wait")})
         job.run(once=True)
         job.run(once=True)
         job.pause()
         before = job.steer("lead", b"Status please.", key="report")
-        self.assertEqual(views.notes(job, key="report")[0]["state"], "queued")
+        row, = views.notes(job, key="report")
+        self.assertEqual((row["state"], row["about"]), ("waiting", "the job is paused"))
         with self.assertRaisesRegex(Hold, "pending steer"):
             job.swap("lead", {"model": "different"})
         with self.assertRaisesRegex(Hold, "pending steer"):
-            job.configure(plan(base, roles__lead__profile={"model": "different"}))
+            job.configure(plan(TEAM, roles__lead__profile={"model": "different"}))
         with self.assertRaises(Hold):
             job.steer("lead", b"Status please.", key="report", turn=True)
         self.assertEqual(job.state(), before)
         job.resume()
         self.assertEqual(job.run()["phase"], "approved")
-        _, initial, retry, _ = self.agents.of("lead")
-        self.assertEqual((initial.session, initial.profile), (retry.session, retry.profile))
-        self.assertIsNotNone(retry.session)
         self.assertEqual(views.notes(job, key="report")[0]["state"], "read")
         self.assertTrue(views.verify(job)["verified"])
+
+    def test_a_steer_goes_with_its_turn_to_the_backup(self):
+        """Nobody is asked then. The steer must not make the team wait for hours that the backup would save."""
+        spare = {"model": "spare"}
+        for name, act in (("before", None), ("meanwhile", lambda job: job.steer("lead", b"Hurry.", key="now"))):
+            with self.subTest(steered=name):
+                job = self.job(plan(TEAM, roles__lead__backup=spare), {
+                    "writer": Running(), ("lead", 2, 2): done("wait")}, {"writer": Running()}, name=name)
+                self.agents.table["lead", 2, 1] = lambda turn, act=act, job=job: (
+                    act and act(job), Limited(int(self.clock()), reset=int(self.clock()) + 18000))[1]
+                self.leave(job)
+                before = self.clock.ahead
+                job.steer("lead", b"Hurry." if act is None else b"Take stock.", key="now" if act is None else "stock")
+                self.leave(job)
+                first, limited, backup = self.agents.of("lead")
+                self.assertEqual((backup.profile, backup.session), (spare, None))
+                self.assertIn(b"[now] Hurry.", backup.prompt)
+                self.assertEqual(self.clock.ahead, before, "it did not wait for the reset")
+                self.assertEqual({row["state"] for row in views.notes(job)}, {"read"})
+                self.assertTrue(views.verify(job)["verified"])
+
+    def test_a_steer_whose_turn_is_gone_blocks_nothing(self):
+        """Ann waits for her limit when Bob stops the round, so her turn ends without the steer."""
+        job = self.start([BOTH], {
+            "ann": lambda turn: (job.steer("ann", b"Use blue."), Limited(int(self.clock()), session="ann-1"))[1],
+            "bob": lambda turn: (self.gate("bob").wait(20), done("stop", "It contradicts itself.")(turn))[1]})
+
+        def wait(seconds):
+            if job.state()["active"].get("ann", {}).get("status") == "limited":
+                self.gate("bob").set()
+            time.sleep(0.002)
+
+        job.wait = wait
+        while not job.state()["fault"]:
+            job.run(once=True)
+        job.pause()
+        self.assertEqual(views.notes(job)[0]["state"], "expired")
+        self.assertEqual(views.status(job)["open_notes"], {})
+        job.swap("ann", {"model": "different"})
+        self.assertTrue(views.verify(job)["verified"])
+
+    def test_a_limit_in_a_stopped_round_ends_the_turn(self):
+        """Bob stopped the round. Nobody waits hours for Ann then, and no backup starts paid work."""
+        for backup in (None, {"model": "spare"}):
+            with self.subTest(backup=backup):
+                self.gates.clear()
+                sample = plan(TEAM, roles__worker__backup=backup) if backup else TEAM
+
+                def ann(turn):
+                    job.note("ann", b"Hurry.", turn=1)
+                    self.gate("ann").wait(20)
+                    return Limited(int(self.clock()), session="a", reset=int(self.clock()) + 18000)
+
+                self.running = job = self.job(sample, {
+                    ("lead", 1): BOTH, ("bob", 1): done("stop", "It contradicts itself."), ("ann", 1): ann},
+                    name=str(bool(backup)))
+                before = self.clock.ahead
+                job.wait = lambda seconds: (job.state()["fault"] and self.gate("ann").set(), time.sleep(0.002))
+                self.assertEqual(job.run()["phase"], "approved")
+                self.assertEqual((len(self.agents.of("ann")), self.clock.ahead), (1, before))
+                self.assertIn(b"did not finish: ann", self.agents.of("lead")[1].prompt)
+                self.assertEqual(views.notes(job)[0]["state"], "closed")
+                self.assertTrue(views.verify(job)["verified"])
 
     def test_worker_at_capacity_does_not_hide_a_ready_lead(self):
         job = self.job(TEAM, {"writer": lambda turn: Limited(int(self.clock()), reset=int(self.clock()) + 60)})
@@ -336,6 +392,27 @@ class Rolling(JobTest):
                 job.steer("lead", b"Now.")
             self.assertEqual(job.state(), before)
             job.note("lead", b"A plain note is as before.")
+        (job.objects.root / before["release"]).unlink()     # Early versions kept no list of their files.
+        self.assertRaisesRegex(Hold, "pinned version or upgrade", job.steer, "lead", b"Now.")
+
+    def test_a_waiting_steer_says_what_comes_first(self):
+        job = self.job(plan(TEAM, max_turns=4), {("lead", 1): done("assign", workers=("ann", "bob"))} | dict.fromkeys(
+            ("ann", "bob"), Running()), dict.fromkeys(("ann", "bob"), Running()))
+        self.leave(job)
+        job.steer("lead", b"Hurry.", key="now")
+        about = lambda: views.notes(job, key="now")[0]["about"]
+        self.assertEqual(about(), "max_turns is reached")
+        job.pause()
+        self.assertEqual(about(), "the job is paused")
+        job = self.job(TEAM, {("lead", 1): BOTH, "ann": Running(), "bob": Running()},
+                       {"ann": done("stop", "It contradicts itself."), "bob": Running()}, name="other")
+        self.leave(job)
+        job.steer("lead", b"Hurry.", key="now")
+        self.assertEqual(sorted(job.state()["active"]), ["bob"])
+        self.assertEqual(about(), "a worker stopped the round, and all return first")
+        self.agents.evidence["bob"] = OSError("lost")
+        job.run()
+        self.assertEqual(about(), "a held turn comes first")
 
     def test_a_steer_brings_a_background_driver_back_and_a_note_does_not(self):
         job = self.start([], {})
@@ -362,7 +439,9 @@ class Rolling(JobTest):
             self.assertEqual(len(set(pool.map(steer, range(2)))), 1)
         before, = views.notes(job, key="act")
         self.assertTrue(before["steer"])
-        self.assertEqual((before["state"], list(before["receipts"])), ("queued", ["recorded"]))
+        self.assertEqual((before["state"], list(before["receipts"])), ("waiting", ["recorded"]))
+        self.assertEqual((before["about"], views.notes(job, key="n1")[0]["about"]),
+                         ("lead gets a turn for it now", "for the next turn"))
         seen = []
 
         def awake(turn):
@@ -372,8 +451,8 @@ class Rolling(JobTest):
 
         self.agents.table["lead", 2] = awake
         self.leave(self.reopen(job))
-        self.assertEqual(seen[0]["state"], "prepared")
-        self.assertEqual(set(seen[0]["receipts"]), {"recorded", "prepared", "started"})
+        self.assertEqual(seen[0]["state"], "sent")
+        self.assertEqual(set(seen[0]["receipts"]), {"recorded", "sent"})
         after, = views.notes(job, key="act")
         self.assertEqual(after["state"], "read")
         self.assertIn("read", after["receipts"])

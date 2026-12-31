@@ -2,9 +2,8 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 
-from . import handoff
 from .journal import Journal
-from .records import Hold, busy, digest, hashfile, require, scan, sha
+from .records import Hold, busy, digest, hashfile, require, scan
 from .turns import late_notes, open_notes
 
 
@@ -13,10 +12,9 @@ def _clock(seconds):
 
 
 def _replacement(profile, history):
-    view = dict(profile=profile, resume=bool(history))
-    if history:
-        view.update({key: history[key] for key in ("source", "partial", "include_inputs", "sha256")})
-    return view
+    """A new agent, and what it gets to read about its seat."""
+    return dict(profile=profile, history=history and {
+        key: history[key] for key in ("source", "partial", "include_inputs", "sha256")})
 
 
 def _reason(job, turn):
@@ -95,7 +93,7 @@ def status(job):
             answered=sum(item["status"] == "answered" for item in s["asks"].values()),
             waiting={key: item["role"] for key, item in s["asks"].items()
                      if item["status"] in ("queued", "open")})
-    notes = {role: [key for key in open_notes(s, role) if _note(s, key)[0] != "expired"]
+    notes = {role: [key for key in open_notes(s, role) if _note(job, s, key)[0] != "expired"]
              for role in {n["role"] for n in s["notes"].values()}}
     view["open_notes"] = {role: keys for role, keys in sorted(notes.items()) if keys}
     if s.get("approval"):
@@ -173,29 +171,41 @@ def log(job, last=None, *, role=None, turn=None, question=None):
     return rows if last is None else rows[-last:] if last else []
 
 
-def _note(s, key):
-    """Return (state, explanation) of a note."""
+def _note(job, s, key):
+    """Return (state, explanation) of a note or a steer.
+
+    It is waiting until an attempt with it has started, then sent, and read once the
+    conversation has answered. Only that answer shows that it arrived. A note that is
+    closed was never read.
+    """
     note = s["notes"][key]
     turn, kept = s["active"].get(note["role"]), s["sessions"].get(note["role"])
-    if note.get("wake") and note["read"]:
-        return "read", "receipt from the conversation that received the steer"
+    if note["read"] and note["only"]:
+        return "read", f"in turn {note['number']}, which it was for"
     if note["closed"]:
-        return "closed", "by " + note["closed"]["by"]
-    if note.get("wake"):
-        if note["turn"] is None:
-            return "queued", "waiting for the lead to take a turn"
-        if turn and turn["logical"] == note["turn"]:
-            if note["carried"]:
-                return "prepared", "included in a request, receipt pending"
-            return "queued", "addressed to the current turn, receipt pending"
+        by = "by " + note["closed"]["by"]
+        return ("read", f"and closed {by} since") if note["read"] else ("closed", by)
+    if (turn["session"] if turn else kept and kept["id"]) in note["read"]:
+        return "read", "by the conversation that this role has now"
     if turn and turn["logical"] in note["carried"]:
-        return "sent", "in the current turn, which has not answered yet"
+        if turn["status"] == "held" and "started" not in turn:
+            return "waiting", "the turn was held before the request went out"
+        if turn["status"] in ("running", "held"):
+            return "sent", "in the current turn, which has not answered yet"
+        return "waiting", "in the request that goes out next"
     if turn and key in late_notes(s, turn):
+        if turn["status"] in ("issued", "limited"):
+            return "waiting", "it goes out with the next request of the current turn"
         return "waiting", ("its turn is held, settle or drop it" if turn["status"] == "held"
                            else "it is read before the current turn counts")
-    if kept and kept["id"] in note["read"]:
-        return "read", "by the conversation that this role has now"
-    return ("expired", "its turn ended first") if note["only"] else ("waiting", "for the next turn")
+    if note["only"]:
+        return "expired", "its turn ended first"
+    if not note.get("wake"):
+        return "waiting", "for the next turn"
+    first = job.rules.closed(s) or s.get("fault") and "stopped"
+    return "waiting", {"paused": "the job is paused", "held": "a held turn comes first",
+                       "spent": "max_turns is reached", "stopped": "a worker stopped the round, and all return first",
+                       }.get(first, f"{note['role']} gets a turn for it now")
 
 
 def notes(job, role=None, key=None):
@@ -203,28 +213,27 @@ def notes(job, role=None, key=None):
     found, stops, s = {}, {}, None
     for row, receipt, _, before, s in _rows(job):
         data, kind = row["data"], row["kind"]
+        turn = s["active"].get(data.get("role"))
         for name, note in s["notes"].items():
             old, entry = before["notes"].get(name), found.setdefault(name, {})
             entry.setdefault("recorded", receipt)
-            prepared = "prepared" if note.get("wake") else "sent"
-            if note.get("wake") and kind == "start" and data["role"] == note["role"] and (
-                    note["turn"] in note["carried"] and not note["read"] and not note["closed"]):
-                entry["started"] = receipt
-            for mark, label in (("carried", prepared), ("read", "read"), ("closed", "closed")):
-                if not note[mark]:
-                    entry.pop(label, None)
-                elif not old or note[mark] != old[mark]:
-                    if label != "prepared" or name not in data.get("heard", ()):
-                        entry[label] = receipt
+            if turn and note["role"] == turn["role"] and turn["logical"] in note["carried"] and (
+                    turn["session"] not in note["read"]):
+                if kind == "start":
+                    entry["sent"] = receipt
+                elif kind == "retry":       # Nothing came of that attempt, so the note did not arrive.
+                    entry.pop("sent", None)
+            for mark in ("read", "closed"):
+                if note[mark] and (not old or note[mark] != old[mark]):
+                    entry[mark] = receipt
         if kind == "interrupt":
-            turn = s["active"][data["role"]]
             stops[data["id"]] = dict(interrupt=data.get("key"), role=data["role"], at=row["utc"],
                                      turn=turn["number"], state="requested", verified=False, recorded=receipt)
         elif data.get("id") in stops and stops[data["id"]]["state"] in ("requested", "held"):
             state, verified = _stopped(job, kind, data)
             stops[data["id"]] |= dict(state=state, verified=verified, ended=receipt)
     rows = [dict(note=name, role=note["role"], by=note["by"], at=note["at"], turn=note["number"],
-                 **dict(zip(("state", "about"), _note(s, name))), turns=len(note["carried"]),
+                 **dict(zip(("state", "about"), _note(job, s, name))), turns=len(note["carried"]),
                  text=job.objects.read(note["text"]).decode(),
                  receipts=found[name], **({"steer": True} if note.get("wake") else {}))
             for name, note in s["notes"].items()]
@@ -270,8 +279,10 @@ def usage(job, meters=False):
                                   unmeasured=row["unmeasured"])
                        for role, row in sorted(s["usage"].items())})
     if meters:
-        profiles = {digest(t["profile"]): t["profile"]
-                    for t in (*s["latest"].values(), *s["active"].values())}
+        # A new agent counts from the swap on. Its meter matters before its first turn.
+        seats = [*s["latest"].values(), *s["active"].values(),
+                 *(job.rules.role(s, role) for role in s.get("replacements", {}))]
+        profiles = {digest(seat["profile"]): seat["profile"] for seat in seats}
         view["meters"] = []
         for profile in profiles.values():
             try:
@@ -310,13 +321,7 @@ def verify(job):
     checked, evidence, refusals = set(), {}, {}
     with Journal(job.path, job.rules) as journal:
         s = journal.check()
-        before = None
-        for row, _, after in journal.walk():
-            if row["kind"] == "start" and "request" in row["data"]:
-                role = row["data"]["role"]
-                raw = handoff.prompt(job, before["replacements"][role], before["active"][role]["task"])
-                require(sha(raw) == row["data"]["request"], "The handoff prompt changed")
-            before = after
+        for row, _ in journal.events():
             for key, pin in _pins(row["data"]):
                 if pin not in checked:
                     job.objects.read(pin)

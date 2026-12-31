@@ -19,17 +19,17 @@ import secrets
 import sys
 import time
 
-from . import handoff
 from .adapters import (Adapter, Continue, Done, Limited, Refused, Running, Turn, Unsent, load_adapter,
                        outcome, package_release)
 from .checks import count, label, name, text
 from .desk import Desk, check_member
 from .flow import Flow
+from .history import attachment, freeze
 from .journal import Journal
 from .records import (Hold, Interrupted, Objects, Pending, busy, canonical, decode, digest, directory,
                       exclusive, private, put, require, scan)
 from .team import Team
-from .turns import bound_notes, code
+from .turns import bound_notes, code, outgoing
 
 KINDS = {kind.kind: kind for kind in (Flow, Team, Desk)}
 FOLDERS = ("objects", "turns", "messages", "reports", "adapter")
@@ -159,6 +159,15 @@ class Job(_JobFiles):
             self.expect = None
             yield journal, s
 
+    @contextmanager
+    def _undriven(self):
+        """Keep drivers out while something changes that they rely on, and say what to do about one."""
+        lock = self.root / "driver.lock"
+        if busy(lock):
+            raise Pending("A driver is at work and holds driver.lock. Use drain first")
+        with exclusive(lock), self.change() as (journal, s):
+            yield journal, s
+
     def record(self, journal, s, kind, **data):
         after = self._known = journal.record(s, kind, data)
         about = {key: data[key] for key in ("role", "choice", "note", "key") if data.get(key)}
@@ -215,7 +224,7 @@ class Job(_JobFiles):
             prompt=self.objects.read(turn["request"]), choices=self.rules.choices(s, turn),
             code=code(turn), folder=self.root / "turns" / turn["id"], work=Path(s["work"]),
             inbox=self.root / "turns" / turn["id"] / "inbox.jsonl",
-            history=handoff.attachment(self, turn))
+            history=attachment(self, turn))
 
     # Conversations that move to another job
 
@@ -301,15 +310,22 @@ class Job(_JobFiles):
             return False
 
     def doubt(self, s, turn):
-        """Look again at what justifies another attempt of this turn. Say why it no longer does."""
-        refused = turn.get("refusal")
-        for ground in turn["grounds"]:
+        """Look again at what justifies another attempt of this turn. Say why it no longer does.
+
+        This is about the last attempt that was sent. Those that were stopped before they
+        went out left no files, and say nothing about the one before them.
+        """
+        refused, last = turn.get("refusal"), turn["attempt"] - 1
+        for ground in reversed(turn["grounds"]):
             attempt = ground["attempt"]
             changed = f"The evidence of attempt {attempt} has changed, so nothing is sent again"
             if not self._intact(ground):
                 return changed
             pending = refused and refused["id"] == ground["id"]
-            if not pending and attempt != turn["attempt"] - 1:
+            if not pending and attempt != last:
+                continue
+            if not self.objects.load(ground["evidence"]).get("files"):
+                last -= 1
                 continue
             earlier = turn | dict(id=ground["id"], attempt=attempt, status="running")
             known = s
@@ -382,11 +398,11 @@ class Job(_JobFiles):
         A role at work reads it like any note, before its current turn counts. Nobody else
         can be steered. A pause, a held turn, a stopped round and max_turns still come first.
         """
-        if turn is not None:
-            count(turn, 1)
         return self._tell(role, body, key, turn, wake=True)
 
     def _tell(self, role, body, key, turn, *, wake=False):
+        if turn is not None:
+            count(turn, 1)
         text = self.objects.save(_bytes(body, 16 << 10))
         with self.change() as (journal, s):
             old = s["notes"].get(key) if key is not None else None
@@ -417,38 +433,39 @@ class Job(_JobFiles):
         return self.objects.save(dict(operator=text(reason, 4096)))
 
     def configure(self, plan):
-        """Use a new plan for future turns."""
+        """Use a new plan for future turns. What swap and effort have set is part of the plan in force."""
         type(self.rules).check(plan)
         return self._configure(plan=plan)
 
-    def swap(self, role, profile, *, resume=False, include_inputs=False):
-        """Replace one paused job's idle seat. The next real task starts a fresh conversation.
+    def swap(self, role, profile, *, history=False, include_inputs=False):
+        """Give an idle seat of a drained job to a new agent, who starts a new conversation.
 
-        With resume, freeze the predecessor's visible log now for that first prompt.
-        Sharing private operator direction also requires include_inputs.
-        Pass expect to Job to bind the change to a reviewed receipt.
+        With history, its first request has a log of what the old agent was asked and what it
+        said. Your own questions, notes, goals and dispatches are only in it with include_inputs.
+        Until the new agent has answered for the first time, another swap can change the choice.
         """
         from .views import verify
-        require(type(resume) is bool, "Choose whether to resume from the session log")
-        require(type(include_inputs) is bool and (not include_inputs or resume),
-                "Only share operator inputs with --resume")
-        with exclusive(self.root / "driver.lock"), self.change() as (journal, s):
-            s = journal.replay()  # Use the sealed cut even if a caller kept and edited a state dict.
-            kept = s["sessions"].get(name(role))
-            require(kept, "This role has no retained conversation to replace")
+        require(type(history) is type(include_inputs) is bool and (history or not include_inputs),
+                "Your inputs can only be shared as part of the history")
+        with self._undriven() as (journal, _):
+            # The caller may have edited the state returned by state(). Use the sealed cut.
+            self._known = s = journal.replay()
+            kept = outgoing(s, name(role))
+            require(kept, f"{role} has no conversation to replace. "
+                    f"Use {'enroll' if self.kind == 'desk' else 'configure'} to change its profile")
             data = dict(role=role, profile=deepcopy(profile), session=kept["id"],
                         position=kept["position"], history=None)
-            self.rules.on_swap(s, data, None)  # Check eligibility before asking for any log.
+            self.rules.on_swap(s, data, None)       # Refuse before the adapter is asked for anything.
             self.check_release()
             require(verify(self)["receipt"] == s["receipt"], "The job changed during verification")
             self.adapter.check_profile(role, deepcopy(data["profile"]))
-            if resume:
-                data["history"] = handoff.freeze(self, journal, role, kept, data["profile"], include_inputs)
+            if history:
+                data["history"] = freeze(self, journal, role, kept, data["profile"], include_inputs)
             return self.record(journal, s, "swap", **data)
 
     def effort(self, role, level):
-        """Set one idle team worker's future effort. None restores the shared default."""
-        require(self.kind == "team", "Only teams have workers")
+        """Set the effort of an idle worker for its next tasks. None goes back to that of its profile."""
+        require(self.kind == "team", "Only a team has workers with an effort of their own")
         name(role)
         if level is not None:
             name(level)
@@ -459,14 +476,26 @@ class Job(_JobFiles):
             if "effort" in data or {"worker_efforts", "worker_profiles"} & (
                     data["plan"].keys() | s["plan"].keys()):
                 self._check_package(s, "setting worker effort")
+            if "plan" in data:
+                self._keep_seats(s, self.rules.apply(s, "configure", data, None))
             return self.record(journal, s, "configure", **data)
+
+    def _keep_seats(self, s, after):
+        """An older plan file must not take a seat from the agent that has it now."""
+        ended = s["sessions"].keys() - after["sessions"].keys()
+        backup = lambda state, role: self.rules.role(state, role).get("backup")
+        undone = sorted(ended & s.get("swaps", {}).keys()) + [
+            role for role in after["switched"] if backup(s, role) not in (None, backup(after, role))]
+        require(not undone, f"This plan is not about the agent that has the seat of {', '.join(undone)} now. "
+                "Edit the plan in force, which configure prints without a plan. To change the agent, use swap")
 
     def _check_package(self, s, purpose):
         """Older readers cannot replay newer fields. Call this under the same lock as the change.
 
         It neither imports nor starts any adapter.
         """
-        require(self.objects.load(s["release"])[0] == package_release(),
+        known = (self.objects.root / s["release"]).exists()     # Early versions kept no list.
+        require(known and self.objects.load(s["release"])[0] == package_release(),
                 f"Use the job's pinned version or upgrade it before {purpose}")
 
     def upgrade(self, adapter=None, *, check=False, review=None):
@@ -487,7 +516,7 @@ class Job(_JobFiles):
             return preview(s) | dict(review=digest(preview(s)), changes=self._changes(s["release"], files),
                                      paused=s["paused"], driver=busy(self.root / "driver.lock"))
         self._given, self._loaded = adapter or self._given, loaded
-        with exclusive(self.root / "driver.lock"), self.change() as (journal, s):
+        with self._undriven() as (journal, s):
             if review is not None:
                 if review == s["reviewed"]:
                     return s    # accepted before, and the answer was lost
@@ -508,6 +537,8 @@ class Job(_JobFiles):
 
     def explain(self, s, turn):
         """Say what the evidence shows about an attempt. An error is returned like an answer."""
+        if turn["status"] == "held" and "started" not in turn:
+            return Unsent({"attempt": "held before it was sent"})
         if (self.root / "turns" / ("." + turn["id"])).exists():
             return Unsent({"adapter": "never called"})
         try:
@@ -556,8 +587,8 @@ class Job(_JobFiles):
         s = self.state()
         if role in s["active"]:
             s, turn = self._uncertain(role)
-            if turn.get("refusal"):
-                # A retry stopped by doubt never ran. Its emptiness cannot clear the earlier doubt.
+            if "started" not in turn:
+                # Of course nothing came of it. What matters is why it was not sent.
                 doubt = self.doubt(s, turn)
                 require(not doubt, doubt)
         else:
@@ -601,21 +632,27 @@ class Job(_JobFiles):
         return dict(discard=session) | (dict(anew=True) if over and turn["request"] != turn["task"] else {})
 
     def drop(self, role, reason):
-        """Give up on an attempt. The job goes on from its current state."""
+        """Give up on a turn, also on one that has not started. The job goes on from its current state."""
         from .driver import Driver
         s, text = self.state(), self._vouched(reason)
         turn = s["active"].get(name(role))
-        if not turn or turn["status"] != "limited":
+        if not turn or turn["status"] not in ("issued", "limited"):
             s, turn = self._uncertain(role)
             found = self.explain(s, turn)
             require(not isinstance(found, Running), "The attempt still runs. Interrupt it first")
             if turn.get("interrupted") and isinstance(found, Continue):
                 return self.wake(Driver(self).cancel(role, turn["id"], found, reason))
         with self.change() as (journal, s):
-            s = self.record(journal, s, "drop", role=role, id=turn["id"], evidence=text)
-            for key in bound_notes(s, turn):
-                s = self.record(journal, s, "clear", note=key, evidence=text)
+            require(s["active"].get(role) == turn, "The attempt changed. Check status before dropping it")
+            s = self.give_up(journal, s, turn, text)
         return self.wake(s)
+
+    def give_up(self, journal, s, turn, evidence):
+        """Drop a turn, and close the notes that were only for it."""
+        s = self.record(journal, s, "drop", role=turn["role"], id=turn["id"], evidence=evidence)
+        for key in bound_notes(s, turn):
+            s = self.record(journal, s, "clear", note=key, evidence=evidence)
+        return s
 
     def interrupt(self, role, *, force=False, key=None, turn=None):
         """Stop a running attempt. It goes on with the notes that wait for it, or ends.
@@ -661,7 +698,7 @@ class Job(_JobFiles):
     def restore(self):
         """Put the working directory back to the last snapshot and keep what it replaces."""
         require(self.kind == "team", "Only a team records its working directory")
-        with exclusive(self.root / "driver.lock"), self.change() as (journal, s):
+        with self._undriven() as (journal, s):
             require(all(turn["status"] != "running" for turn in s["active"].values()),
                     "Wait for running turns to settle")
             kept = self.root / f"replaced-{s['seq'] + 1:04d}"
@@ -765,10 +802,25 @@ class Job(_JobFiles):
         self.adapter.start([sys.executable, "-m", "cluster_arc", "run", str(self.root)], log)
         # A driver takes the lock, or has already said in the log why it stopped.
         for _ in range(500):
-            if busy(lock) or log.stat().st_size > before:
+            if busy(lock):
                 return
+            if log.stat().st_size > before:
+                return self._refused(log, before)
             time.sleep(0.02)
         raise Hold("The driver has not reported yet. Check driver.log")
+
+    @staticmethod
+    def _refused(log, before):
+        """Pass on why a driver stopped at once. Nobody would look for the reason in its log."""
+        with log.open("rb") as stream:
+            stream.seek(before)
+            last = stream.read().strip().rpartition(b"\n")[2]
+        try:
+            reason = decode(last)
+        except Hold:
+            return
+        if type(reason) is dict and reason.keys() == {"hold"}:
+            raise Hold(reason["hold"])
 
     def wake(self, s):
         """Bring the background driver back if a change gave it something to do."""

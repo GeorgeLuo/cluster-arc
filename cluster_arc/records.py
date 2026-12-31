@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+import time
 
 
 class Hold(Exception):
@@ -179,9 +180,36 @@ def holds(stream, path):
         return False
 
 
+def _owned(stream):
+    """Whether somebody owns the lock of this open file. A look shares it for an instant."""
+    try:
+        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(stream, fcntl.LOCK_UN)
+    return False
+
+
+def claim(stream):
+    """Own the lock of an open file, or return False because somebody else does.
+
+    A look is no owner, so it is waited out. Otherwise anyone who asks for the status could
+    keep a driver from starting. The wait ends after two seconds, whoever is looking.
+    """
+    for _ in range(200):
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if _owned(stream):
+                return False
+            time.sleep(0.01)
+    return False
+
+
 @contextlib.contextmanager
 def exclusive(path, *, wait=False):
-    """Hold a process lock. Without wait a busy lock is Pending, never a queue.
+    """Hold a process lock. Without wait a lock with an owner is Pending, never a queue.
 
     A lock file that was replaced meanwhile protects nothing, so it is refused.
     """
@@ -189,10 +217,10 @@ def exclusive(path, *, wait=False):
             and (not path.exists() or path.is_file()), f"Unsafe lock {path.name}")
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "rb+") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError as exc:
-            raise Pending(f"Another process holds {path.name}") from exc
+        if wait:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        elif not claim(stream):
+            raise Pending(f"Another process holds {path.name}")
         require(holds(stream, path), f"The lock {path.name} was replaced")
         yield stream
 
@@ -202,11 +230,7 @@ def busy(path):
     if not path.exists():
         return False
     with private(path).open("rb") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        return False
+        return _owned(stream)
 
 
 def scan(root, ignore=("__pycache__",)):
