@@ -302,6 +302,19 @@ class _Observer(Journal):
     _mode = "ro"
 
 
+class Observed(_JobFiles):
+    """A job for somebody who only looks. The views can read it, and nothing can change it."""
+
+    def __init__(self, root):
+        super().__init__(root, _Observer)
+        self.known = None       # the last state, where the next replay goes on
+
+    def state(self):
+        with self.journal() as journal:
+            self.known = journal.replay(self.known)
+        return self.known
+
+
 class JobMessages:
     """The CLI opts into handoffs. Keep the original progress/final archive by default.
 
@@ -317,7 +330,7 @@ class JobMessages:
 
     @classmethod
     def open(cls, root, **options):
-        return cls(_JobFiles(root, _Observer), **options)
+        return cls(Observed(root), **options)
 
     def _assignment(self, row, receipt, s):
         data = row["data"]
@@ -391,7 +404,7 @@ class JobMessages:
 
     def __call__(self):
         snapshot = self.progress()
-        with _Observer(self.job.path, self.job.rules) as journal:
+        with _Observer(self.job.path, self.job.rules) as journal:       # also for a Job, which could write
             for row, receipt, s in journal.walk(self.state):
                 entries = list(self._project(row, receipt, s))
                 self.finals.extend(entries)

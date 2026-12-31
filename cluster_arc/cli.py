@@ -20,6 +20,7 @@ create and watch
   run JOB                 drive it here          start JOB    drive it in the background
   status JOB              what it is doing and what it waits for
   jobs [DIR]              one line for every job in a directory
+  tui [PATH]              watch and control one job, or all in a directory, on one screen
   wait JOB                block until it is finished or needs you
   messages JOB            what the agents said, optionally followed live
   log JOB                 every event            usage JOB    tokens and provider meters
@@ -89,6 +90,9 @@ def parser():
     verb("status", "Show what the job is doing and what it waits for.")
     verb("jobs", "Show every job in a directory.", job=False).add_argument(
         "folder", nargs="?", type=Path, default=Path("."))
+    verb("tui", "Watch and control jobs on one screen. Opening and leaving it changes nothing.", job=False
+         ).add_argument("path", nargs="?", type=Path, default=Path("."),
+                        help="a job, or a directory with jobs (default: the current one)")
     verb("wait", "Block until the job is finished or needs you.")
     log = verb("log", "List events without private text, for one role, turn or question if you like.")
     log.add_argument("-n", "--last", type=int)
@@ -207,6 +211,9 @@ def execute(args):
         for row in views.overview(args.folder.resolve(), Job):
             show(row)
         return None
+    if verb == "tui":
+        from . import tui
+        return tui.show(args.path)
     if verb == "messages":
         if args.job.is_dir() and not (args.job / "journal.sqlite").exists():
             return messages.display(messages.Directory(args.job), args)

@@ -69,6 +69,11 @@ class _JobFiles:
         self.kind = journal.first(self.path)["plan"]["kind"]
         self.rules = KINDS[self.kind]()
         self.objects = Objects(self.root / "objects")
+        self._opened = journal
+
+    def journal(self):
+        """Open the journal to read it, in the way that suits whoever opened these files."""
+        return self._opened(self.path, self.rules)
 
 
 class Job(_JobFiles):
@@ -145,7 +150,7 @@ class Job(_JobFiles):
         return self._known
 
     def state(self):
-        with Journal(self.path, self.rules) as journal:
+        with self.journal() as journal:
             return self._replay(journal)
 
     @contextmanager

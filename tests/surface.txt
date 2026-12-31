@@ -4,6 +4,7 @@ command run job [--once]
 command start job
 command status job
 command jobs [folder]
+command tui [path]
 command wait job
 command log job [--last] [--role] [--turn] [--id]
 command messages job [--last] [--follow] [--role] [--handoffs] [--no-handoffs] [--width] [--color] [--plain] [--json]
