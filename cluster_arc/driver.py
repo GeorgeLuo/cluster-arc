@@ -3,6 +3,7 @@
 One process drives a job at a time. It holds driver.lock, while operators need
 only the short control.lock, so a pause never waits for a model.
 """
+from copy import deepcopy
 from datetime import datetime
 import fcntl
 import threading
@@ -189,7 +190,7 @@ class Driver:
     def _empty_meter(self, profile):
         """Read the meter without letting it get in the way. Unknown usage blocks nothing."""
         try:
-            rows = [row for row in self.job.adapter.meter(profile) or () if row["remaining"] <= 0]
+            rows = [row for row in self.job.adapter.meter(deepcopy(profile)) or () if row["remaining"] <= 0]
             if rows:
                 started = [row["started"] for row in rows if row.get("started") is not None]
                 resets = [row["reset"] for row in rows if row.get("reset") is not None]

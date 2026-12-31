@@ -12,6 +12,7 @@ The journal is the only state. Everything else is evidence that it points to,
 or a copy that can be written again.
 """
 from contextlib import contextmanager
+from copy import deepcopy
 import os
 from pathlib import Path
 import secrets
@@ -19,7 +20,7 @@ import sys
 import time
 
 from .adapters import (Adapter, Continue, Done, Limited, Refused, Running, Turn, Unsent, load_adapter,
-                       outcome)
+                       outcome, package_release)
 from .checks import label, name, text
 from .desk import Desk, check_member
 from .flow import Flow
@@ -207,7 +208,7 @@ class Job(_JobFiles):
         kept = s["sessions"].get(turn["role"]) if turn["session"] else None
         return Turn(
             id=turn["id"], role=turn["role"], kind=turn["kind"], number=turn["number"],
-            attempt=turn["attempt"], profile=turn["profile"],
+            attempt=turn["attempt"], profile=deepcopy(turn["profile"]),
             session=self.objects.read(turn["session"]).decode() if turn["session"] else None,
             position=self.objects.load(kept["position"]) if kept and kept["position"] else None,
             prompt=self.objects.read(turn["request"]), choices=self.rules.choices(s, turn),
@@ -399,7 +400,24 @@ class Job(_JobFiles):
     def configure(self, plan):
         """Use a new plan for future turns."""
         type(self.rules).check(plan)
-        return self._control("configure", plan=plan)
+        return self._configure(plan=plan)
+
+    def effort(self, role, level):
+        """Set one idle team worker's future effort. None restores the shared default."""
+        require(self.kind == "team", "Only teams have workers")
+        name(role)
+        if level is not None:
+            name(level)
+        return self._configure(role=role, effort=level)
+
+    def _configure(self, **data):
+        with self.change() as (journal, s):
+            # Older readers cannot replay these fields. Check the package under the
+            # same lock as the change, without importing or starting any adapter.
+            if "effort" in data or "worker_efforts" in data["plan"] or "worker_efforts" in s["plan"]:
+                require(self.objects.load(s["release"])[0] == package_release(),
+                        "Use the job's pinned version or upgrade it before setting worker effort")
+            return self.record(journal, s, "configure", **data)
 
     def upgrade(self, adapter=None, *, check=False, review=None):
         """Accept the installed code, or another adapter, for a paused job.

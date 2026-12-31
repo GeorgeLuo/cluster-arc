@@ -1,4 +1,5 @@
 """Read-only answers about a job. None of them print private text or native handles."""
+from copy import deepcopy
 from datetime import datetime, timezone
 
 from .journal import Journal
@@ -95,6 +96,8 @@ def status(job):
         view["origin"] = s["origin"]["name"]
     if s["carried"]:
         view["carried"] = {role: "{job}:{role}".format(**source) for role, source in s["carried"].items()}
+    if job.kind == "team":
+        view["worker_efforts"] = dict(s["plan"].get("worker_efforts", {}))
     return view
 
 
@@ -145,6 +148,8 @@ def log(job, last=None, *, role=None, turn=None, question=None):
             shown["workers"] = sorted(data["tasks"])
         if data.get("told"):
             shown["told"] = sorted(data["told"])
+        if row["kind"] == "configure" and "effort" in data:
+            shown["effort"] = data["effort"]
         if role in (None, data.get("role")) and turn in (None, shown.get("turn")) and question in (
                 None, data.get("key") if row["kind"] == "ask" else about and about.get("key")):
             rows.append(dict(seq=row["seq"], at=row["utc"], event=row["kind"], **shown, receipt=receipt))
@@ -239,7 +244,7 @@ def usage(job, meters=False):
         view["meters"] = []
         for profile in profiles.values():
             try:
-                found = job.adapter.meter(profile)
+                found = job.adapter.meter(deepcopy(profile))
             except Exception as exc:
                 found = f"unavailable, {type(exc).__name__}"
             view["meters"].append(dict(profile=profile, meters=found if found else "unknown",

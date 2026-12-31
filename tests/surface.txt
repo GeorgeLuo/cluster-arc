@@ -16,6 +16,7 @@ command note job [--expect] role [--turn] [--id]
 command notes job [role] [--id]
 command clear job [--expect] note reason
 command configure job [--expect] plan
+command effort job [--expect] role [level] [--reset]
 command upgrade job [--expect] [--adapter] [--check] [--review]
 command settle job [--expect] role [--check]
 command retry job [--expect] role [--check] [--confirmed]
@@ -32,9 +33,9 @@ command admit job [--expect] role
 command retire job [--expect] role reason
 command receive job file
 prints check: adapter changes checkpoint driver installed paused receipt release review
-prints log: at attempt choice event key notes receipt role seq turn workers
+prints log: at attempt choice effort event key notes receipt role seq turn workers
 prints notes: about at by note receipts role state text turn turns
-prints status: active approval driver finished job kind last members open_notes paused phase questions receipt release reports round seq state step stopped waiting_for work
+prints status: active approval driver finished job kind last members open_notes paused phase questions receipt release reports round seq state step stopped waiting_for work worker_efforts
 prints usage: meters roles
 prints verify: attempts checkpoint events objects receipt release verified
 events desk: admit ask cancel clear configure continue drop enroll hold interrupt limit note pause release resume retire retry settle start upgrade
@@ -63,6 +64,7 @@ cluster_arc.Job.resume()
 cluster_arc.Job.note(role, body, *, key=, turn=)
 cluster_arc.Job.clear(note, reason)
 cluster_arc.Job.configure(plan)
+cluster_arc.Job.effort(role, level)
 cluster_arc.Job.upgrade(adapter=, *, check=, review=)
 cluster_arc.Job.decide(choice, body)
 cluster_arc.Job.settle(role, *, check=)

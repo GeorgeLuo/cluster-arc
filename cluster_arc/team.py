@@ -38,7 +38,7 @@ SAMPLE = {
 
 
 def check(plan):
-    fields(plan, ("kind", "roles"), ("parallel", "window", "max_turns", "ignore"))
+    fields(plan, ("kind", "roles"), ("parallel", "window", "max_turns", "ignore", "worker_efforts"))
     fields(plan["roles"], (*CONTROLLERS, "worker"))
     for role, spec in plan["roles"].items():
         if role != "arbiter" or spec is not None:
@@ -47,6 +47,12 @@ def check(plan):
     ignored = plan.get("ignore", [])
     require(type(ignored) is list and all(type(part) is str for part in ignored),
             "Ignore is a list of file or directory names")
+    efforts, worker = plan.get("worker_efforts", {}), plan["roles"]["worker"]
+    require(type(efforts) is dict, "Worker efforts map worker names to levels")
+    for role, level in efforts.items():
+        require(name(role) not in RESERVED, "That name is reserved")
+        # Validate the merged settings, including size and distinctness from the backup.
+        role_settings(worker | dict(profile=worker["profile"] | dict(effort=name(level))))
     return plan
 
 
@@ -83,9 +89,26 @@ class Team(Asks):
         require(role in s["turns"] or role in s["sessions"], "Unknown worker")
         return roles["worker"]
 
+    def worker_profile(self, s, role):
+        """The profile of a worker's next task. The plan may name a worker before its first one.
+
+        role() keeps giving the shared settings, so another effort does not end a conversation.
+        """
+        levels = s["plan"].get("worker_efforts", {})
+        require(name(role) not in RESERVED and
+                (role in levels or role in s["turns"] or role in s["sessions"]), "Unknown worker")
+        spec = s["plan"]["roles"]["worker"]
+        if role in s["switched"]:
+            require(spec.get("backup"), "This worker needs its backup profile")
+            return spec["backup"]
+        profile = spec["profile"]
+        return profile | dict(effort=levels[role]) if role in levels else profile
+
     def issue(self, s, role, *args, **about):
         if role not in CONTROLLERS and role not in s["turns"]:
             s = s | dict(turns=s["turns"] | {role: 0})
+        if role in s["plan"].get("worker_efforts", {}) and role not in s["switched"]:
+            about.update(profile=self.worker_profile(s, role), effort_override=True)
         return super().issue(s, role, *args, **about)
 
     def due(self, s):
@@ -143,6 +166,14 @@ class Team(Asks):
         if s["phase"] != "approved":
             return {}
         return {role: {"default": self.current(s, role)} for role in s["sessions"]}
+
+    def current(self, s, role):
+        # After a reset, don't let the last answer's override leak into the next
+        # question. Members without an override keep the historical rule.
+        if role not in s["switched"] and (role in s["plan"].get("worker_efforts", {})
+                                          or s["latest"].get(role, {}).get("effort_override")):
+            return self.worker_profile(s, role)
+        return super().current(s, role)
 
     def advanced(self, s, turn, d):
         fields(d, ("choice", "snapshot"), ("tasks", "until", "told"))
@@ -250,8 +281,26 @@ class Team(Asks):
                 "Wait for running turns to settle")
         return s
 
+    def on_configure(self, s, d, at):
+        """Only a named idle worker's effort can change without pausing the team."""
+        if "plan" in d:
+            return super().on_configure(s, d, at)
+        fields(d, ("role", "effort"))
+        role, level = d["role"], d["effort"]
+        self.worker_profile(s, role)
+        require(role not in s["active"], "This worker has an unfinished turn")
+        require(role not in s["switched"], "This worker is using its backup")
+        levels = s["plan"].get("worker_efforts", {})
+        levels = without(levels, role) if level is None else levels | {role: level}
+        return s | dict(plan=check(s["plan"] | dict(worker_efforts=levels)))
+
     def reconfigure(self, s, plan):
         check(plan)
+        old, new = s["plan"].get("worker_efforts", {}), plan.get("worker_efforts", {})
+        require(all(old.get(r) == new.get(r) for r in s["active"]),
+                "A worker with an unfinished turn keeps its effort")
+        require(all(old.get(r) == new.get(r) for r in s["switched"]),
+                "A worker using its backup keeps its effort")
         return s
 
     @staticmethod

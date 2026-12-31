@@ -87,6 +87,17 @@ question. The seat can be any role of a team, a persistent role of a flow, or a
 place at a new desk. Your adapter has to support
 [`fork`](adapters.md#carry-and-take-over-conversations).
 
+For a lead and its existing workers, set `"arbiter": null` in the team's roles
+and use [operator dispatch and approval](teams.md#take-the-arbiters-seat).
+Carry the lead and each retained worker by name. Set their future
+[worker efforts](teams.md#set-a-workers-effort) in the destination plan.
+Leave a new worker out of `--carry` and have the lead assign its name when needed.
+
+An adapter can give a copy a different handle. For an exclusive move that must
+keep the same identities, verify the actual handles and positions under the
+adapter's writer locks. Retire the source desk seats before the target runs.
+If exclusive continuity cannot be established, stop before dispatch.
+
 ## Bring a conversation along
 
 A member may already exist, in a terminal of yours or under another controller.

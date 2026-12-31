@@ -60,6 +60,7 @@ The plan describes the three roles.
 | `profile` | Settings for your adapter. The harness does not interpret them, but the adapter must report that it really used them. |
 | `instructions` | Optional text at the start of each request to that role. |
 | `backup` | Optional second profile that takes over when a usage limit stops the first. |
+| `worker_efforts` | Optional top-level map from individual worker names to effort levels. |
 | `parallel` | Most workers at a time. The default is 4. |
 | `window` | Length of a usage window in seconds, used when the provider does not report a reset. |
 | `max_turns` | Stop starting turns after this many attempts. Raise it with `configure`. |
@@ -133,8 +134,37 @@ how it goes on, and `verified` says whether the adapter confirmed the stop.
 
 `pause` lets running turns finish and starts nothing new. `resume` goes on.
 `drain` pauses and returns when the running turns have finished. While a job is
-paused, `configure JOB plan.json` changes the plan for future turns. A role with a
-new profile starts a new conversation.
+paused, `configure JOB plan.json` replaces the plan for future turns. Changing the
+shared profile starts new conversations. Use individual efforts to keep them.
+
+## Set a worker's effort
+
+For example, give the shared worker profile an effort of `high` and put
+`"worker_efforts": {"writer": "low", "editor": "xhigh"}` at the top of the plan.
+Each override changes only `profile.effort`. Naming a worker here reserves no slot
+and starts no conversation. The lead assigns work by name as usual.
+
+```sh
+cluster-arc effort poem writer high
+cluster-arc status poem
+cluster-arc log poem --role writer
+cluster-arc effort poem writer --reset
+```
+
+Use a worker already assigned, [carried](members.md#give-a-member-a-seat-in-another-job)
+or named in the map. The worker must be idle. Other roles can keep working.
+Use `--expect RECEIPT` from `status` to refuse a change if the job moved on.
+`--reset` removes the override. A full plan replacement also removes omitted
+overrides. Both paths protect unfinished turns, including queued tasks, holds
+and waits for capacity. A retry keeps the original attempt's profile. A worker
+that switched to its backup uses that backup as written.
+
+`status` shows configured overrides in `worker_efforts`. Check `active` for the
+issued profile and `last` for the verified one. The setting applies to later tasks
+and questions after approval. Use a lowercase name for a level that your
+[adapter](adapters.md#your-own-class) supports on both fresh and resumed turns.
+Upgrade older jobs before using the field or command. Older readers will refuse
+a journal that uses them.
 
 ## Take the arbiter's seat
 

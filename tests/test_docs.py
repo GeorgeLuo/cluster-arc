@@ -38,7 +38,8 @@ prompt, args = sys.stdin.read(), sys.argv[1:]
 seen = pathlib.Path("seen")
 seen.write_text(str(int(seen.read_text() if seen.exists() else 0) + 1))
 session = args[args.index("--resume") + 1] if "--resume" in args else "native-1"
-say(type="session", id=session, model=args[args.index("--model") + 1])
+profile = {k: args[args.index("--" + k) + 1] for k in ("model", "effort") if "--" + k in args}
+say(type="session", id=session, **profile)
 say(type="message", text="Looking at it")
 if "sleep" in prompt and seen.read_text() == "1":
     time.sleep(60)
@@ -49,7 +50,7 @@ if "crash" in prompt:
     os.abort()
 code = prompt.split("ARC OK ")[1][:12] if "ARC OK " in prompt else ""
 say(type="result", text=(f"ARC OK {code}\\n" if code else "") + f"Done in {session}.",
-    model=args[args.index("--model") + 1], usage={"input": len(prompt), "output": 3})
+    **profile, usage={"input": len(prompt), "output": 3})
 """
 
 
@@ -134,6 +135,22 @@ class Documentation(unittest.TestCase):
                 if word == "limit":
                     self.assertEqual((job.root / "work/seen").read_text(), "3")
                     self.assertEqual(s["turns"], {"author": 2})
+
+    def test_the_example_adapter_applies_effort_on_start_and_resume(self):
+        folder = self.folder(ROOT / "docs/adapters.md")
+        sample = {"kind": "desk", "members": {"reader": {"profiles": {
+            "default": {"model": "small", "effort": "ultra"},
+            "next": {"model": "small", "effort": "xhigh"},
+            "invalid": {"model": "small", "effort": "unknown"}}}}}
+        os.environ.update(PATH=self.environment["PATH"])
+        job = Job.create(folder / "desk", sample, adapter=str(folder / "adapter.py"))
+        for profile in ("default", "next", "invalid"):
+            job.ask("reader", b"Read this.", profile=profile)
+        s = job.run()
+        self.assertEqual(s["latest"]["reader"]["profile"]["effort"], "xhigh")
+        self.assertEqual(s["active"]["reader"]["status"], "held")
+        self.assertEqual((job.root / "work/seen").read_text(), "2")
+        self.assertTrue(views.verify(job)["verified"])
 
     def test_the_example_adapter_goes_on_with_a_note_when_it_is_interrupted(self):
         folder = self.folder(ROOT / "docs/adapters.md")

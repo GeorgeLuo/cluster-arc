@@ -23,10 +23,16 @@ A job made with an instance can only be driven from Python. Add
 conversation.
 
 The methods match the commands: `run`, `start`, `pause`, `drain`, `resume`, `note`,
-`clear`, `configure`, `upgrade`, `decide`, `settle`, `retry`, `drop`, `interrupt`,
+`clear`, `configure`, `effort`, `upgrade`, `decide`, `settle`, `retry`, `drop`, `interrupt`,
 `restore`, `ask`, `answer`, `enroll`, `admit`, `retire` and `receive`. The read-only
 views are in `cluster_arc.views`. `duplicate(source, target, goal, carry=…)` starts the
 next team.
+
+For a team, `job.effort("writer", "high")` changes just that idle worker.
+`job.effort("writer", None)` restores the shared setting. Both return the new
+state and record a `configure` event with the role and effort. Use
+`Job(root, expect=receipt)` for a change based on a specific journal head.
+See [worker efforts](teams.md#set-a-workers-effort).
 
 Two exceptions matter. `Hold` means that a person or evidence is needed. `Pending` means
 that nothing is wrong and somebody else is busy, or an answer has not arrived. `answer`

@@ -166,6 +166,33 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.json("run", "flow")["state"], "spent")
         self.assertIn("already uses", (self.json("pause", "flow"), self.refused("upgrade", "flow"))[1])
 
+    def test_effort_changes_one_workers_future_turns(self):
+        sample = plan(TEAM, roles__arbiter=None, roles__worker__profile__effort="high",
+                      worker_efforts={"writer": "low"})
+        Path("levels.json").write_text(json.dumps(sample))
+        start = self.create("levels", "--goal", "goal.md")
+        change = "effort", "levels", "writer"
+        first = self.json(*change, "xhigh", "--expect", start["receipt"])
+        self.assertEqual(first["worker_efforts"], {"writer": "xhigh"})
+        self.assertIn("moved on", self.refused(*change, "low", "--expect", start["receipt"]))
+        self.assertIn("Unknown worker", self.refused("effort", "levels", "stranger", "low"))
+        self.refused(*change, "bad level")
+        self.assertEqual(self.json("status", "levels")["receipt"], first["receipt"])
+        self.json("dispatch", "levels", stdin=b"Write two lines.")
+        issued = self.json("run", "levels", "--once")
+        self.assertEqual(issued["active"]["writer"]["profile"]["effort"], "xhigh")
+        self.assertIn("unfinished", self.refused(*change, "--reset"))
+        self.json("run", "levels")
+        reset = self.json(*change, "--reset")
+        self.assertEqual(reset["worker_efforts"], {})
+        self.assertEqual(reset["last"]["writer"]["profile"]["effort"], "xhigh")
+        self.json("dispatch", "levels", stdin=b"Finish the poem.")
+        again = self.json("run", "levels")
+        self.assertEqual(again["last"]["writer"]["profile"]["effort"], "high")
+        rows = self.run_cli("log", "levels", "--role", "writer").splitlines()
+        self.assertEqual([r["effort"] for r in map(json.loads, rows) if "effort" in r], ["xhigh", None])
+        self.assertTrue(self.json("verify", "levels")["verified"])
+
     def test_recovery_commands(self):
         Path("broken.py").write_text(
             "from cluster_arc import Adapter, Unsent\nclass Adapter(Adapter):\n"

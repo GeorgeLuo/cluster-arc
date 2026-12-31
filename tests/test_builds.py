@@ -10,7 +10,7 @@ import unittest
 
 from cluster_arc import Job
 from cluster_arc.records import exclusive
-from support import FLOW, plan
+from support import FLOW, TEAM, plan
 
 PACKAGE = Path(__file__).resolve().parents[1] / "cluster_arc"
 
@@ -75,6 +75,21 @@ class Builds(unittest.TestCase):
         self.call(self.old, "pause", "job")
         self.assertIn("moved on", self.call(self.new, "upgrade", "job", "--expect", stale, code=2)["hold"])
         self.assertIn("other code", self.call(self.new, "run", "job", code=2)["hold"])
+
+    def test_a_new_build_cannot_write_worker_settings_before_upgrade(self):
+        sample = plan(TEAM, roles__arbiter=None, worker_efforts={"writer": "high"})
+        (self.base / "plan.json").write_text(json.dumps(sample))
+        (self.base / "goal.md").write_text("Write a poem.")
+        self.call(self.old, "create", "poem", "--plan", "plan.json", "--goal", "goal.md",
+                  "--adapter", "demo")
+        before = self.call(self.old, "pause", "poem")
+        for args in (("effort", "poem", "writer", "low"), ("configure", "poem", "plan.json")):
+            self.assertIn("pinned", self.call(self.new, *args, code=2)["hold"])
+        self.assertEqual(self.call(self.old, "verify", "poem")["receipt"], before["receipt"])
+        self.call(self.new, "upgrade", "poem", "--expect", before["receipt"])
+        after = self.call(self.new, "effort", "poem", "writer", "low")
+        self.assertEqual(after["worker_efforts"], {"writer": "low"})
+        self.assertTrue(self.call(self.new, "verify", "poem")["verified"])
 
     def test_only_the_reviewed_code_is_accepted(self):
         self.call(self.old, "drain", "job")

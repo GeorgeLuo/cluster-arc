@@ -80,6 +80,11 @@ from cluster_arc import Continue, Done, Limited, Running, Unsent, process
 class Adapter(cluster_arc.Adapter):
     def run(self, turn, say):
         argv = ["my-agent", "--model", turn.profile["model"]]
+        if "effort" in turn.profile:
+            level = turn.profile["effort"]
+            if level not in ("low", "high", "xhigh", "ultra"):
+                raise cluster_arc.Hold("Unsupported effort for this client")
+            argv += ["--effort", level]
         if turn.session:
             argv += ["--resume", turn.session]
         process.start(turn.folder, argv, stdin=turn.prompt, cwd=turn.work)
@@ -102,11 +107,15 @@ class Adapter(cluster_arc.Adapter):
             return Limited(limit["at"], reset=limit.get("reset"), session=session)
         if "result" in events and process.result(turn.folder) == 0:
             result = events["result"]
-            return Done(session, {"model": result["model"]}, result["text"],
+            return Done(session, self.observed(result), result["text"],
                         usage={"scope": "delta", "total": result["usage"]})
         if session and process.interrupted(turn.folder):
-            return Continue(session, {"model": events["session"]["model"]})
+            return Continue(session, self.observed(events["session"]))
         return None  # Nobody can tell, so the turn is held.
+
+    @staticmethod
+    def observed(event):
+        return {key: event[key] for key in ("model", "effort") if key in event}
 
     def interrupt(self, turn, force):
         process.interrupt(turn.folder, force=force)
@@ -116,6 +125,13 @@ class Adapter(cluster_arc.Adapter):
 must not send anything. Writing `run` so that it ends with `inspect`, as here, means that
 a crash at any point is explained by the same code. `turn.folder` is the place for
 evidence. It already contains the turn as `request.json`.
+
+The level names above belong to the example client. Translate the resolved
+`turn.profile` on **every** invocation, including resume. Check the old position
+against the last verified settings, then apply the new effort for this turn.
+Report the settings observed for this attempt. A missing or different effort
+holds the result. If the client cannot change effort in the same conversation,
+reject the request before sending. Never silently open a replacement.
 
 | Outcome | Meaning |
 | --- | --- |
