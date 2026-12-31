@@ -135,11 +135,11 @@ class LayoutTest(unittest.TestCase):
         plain = {"TERM": "dumb"}
         self.assertEqual(self.terminal(36, STREAM[1:], env=plain), AT_36)
         prose = message(text="word " * 80)
-        for columns, longest in ((10, 9), (24, 23), (80, 79), (300, 100)):
+        for columns, longest in ((10, 9), (24, 23), (80, 79), (120, 119), (160, 159), (300, 299)):
             rows = self.terminal(columns, [prose], env=plain).splitlines()
             body = rows[rows.index("") + 1:]
             self.assertTrue(all(re.match(" {4}[^ ]", row) for row in body))
-            self.assertLessEqual(max(map(len, body)), longest)
+            self.assertLessEqual(max(map(len, rows)), longest)
             self.assertGreater(max(map(len, body)), longest - 6)
             self.assertEqual("".join(row[4:] + " " for row in body).split(), ["word"] * 80)
         again = message(uid="next", text="word " * 80)
@@ -147,8 +147,9 @@ class LayoutTest(unittest.TestCase):
         _, first, _, second = text.split("\n\n")
         self.assertEqual(max(map(len, first.splitlines())), 78)
         self.assertEqual(max(map(len, second.splitlines())), 38)
-        # An unreported size leaves rows for the terminal to break.
-        self.assertIn("word " * 80, self.terminal(0, [prose], env=plain))
+        # An unreported size still gets useful wrapping.
+        self.assertEqual(self.terminal(0, [prose], env=plain),
+                         self.terminal(101, [prose], env=plain))
 
     def test_same_source_keeps_its_color(self):
         batch = [message(uid=str(i), role=role, time=f"2024-04-01T10:02:0{i}Z")

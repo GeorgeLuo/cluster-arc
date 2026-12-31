@@ -18,6 +18,7 @@ import sys
 import unicodedata
 
 from . import layout, packets
+from .job import _JobFiles
 from .journal import Journal
 from .streams import JsonLines, names
 from .turns import code
@@ -267,6 +268,12 @@ def _intro(report, turn, routes):
     return "\n".join(lines).strip("\n")
 
 
+class _Observer(Journal):
+    """Follow new commits, leaving even crash recovery to the job owner."""
+
+    _mode = "ro"
+
+
 class JobMessages:
     """The CLI opts into handoffs. Keep the original progress/final archive by default.
 
@@ -279,6 +286,10 @@ class JobMessages:
         self.finals, self.state = [], None
         self.handoffs, self.ask_sender = handoffs, ask_sender
         self.callers = {}
+
+    @classmethod
+    def open(cls, root, **options):
+        return cls(_JobFiles(root, _Observer), **options)
 
     def _assignment(self, row, receipt, s):
         data = row["data"]
@@ -362,7 +373,7 @@ class JobMessages:
 
     def __call__(self):
         snapshot = self.progress()
-        with Journal(self.job.path, self.job.rules) as journal:
+        with _Observer(self.job.path, self.job.rules) as journal:
             for row, receipt, s in journal.walk(self.state):
                 entries = list(self._project(row, receipt, s))
                 self.finals.extend(entries)
@@ -378,6 +389,12 @@ def options(parser):
             raise argparse.ArgumentTypeError("expected a nonnegative count")
         return n
 
+    def width(s):
+        columns = int(s)
+        if columns < layout.MIN_WIDTH:
+            raise argparse.ArgumentTypeError(f"expected at least {layout.MIN_WIDTH} columns")
+        return columns
+
     parser.add_argument("-n", "--last", type=count, metavar="N",
                         help="start with the last N messages across all streams (default: all)")
     parser.add_argument("-f", "--follow", action="store_true",
@@ -387,10 +404,12 @@ def options(parser):
     routes = parser.add_mutually_exclusive_group()
     routes.add_argument("--handoffs", action="store_true", help="only show agent-to-agent messages")
     routes.add_argument("--no-handoffs", action="store_true", help="show original progress and finals only")
+    parser.add_argument("--width", type=width, metavar="COLS",
+                        help="render at this many columns, including over a pipe")
     colors = parser.add_mutually_exclusive_group()
     colors.add_argument("--color", choices=("auto", "always", "never"), default="auto",
-                        help="color headings, even over a pipe with 'always' (default: auto)")
-    colors.add_argument("--plain", action="store_true", help="unwrapped text without color")
+                        help="style headings and Markdown, even over a pipe with 'always' (default: auto)")
+    colors.add_argument("--plain", action="store_true", help="unwrapped original text without styling")
     parser.add_argument("--json", action="store_true",
                         help="print one JSON object per message")
 
@@ -407,7 +426,7 @@ def display(source, args, *, out=None, err=None, wait=_attached):
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
     timeline = Timeline()
-    terminal = layout.Terminal(out, getattr(args, "color", "auto"))
+    terminal = layout.Terminal(out, getattr(args, "color", "auto"), getattr(args, "width", None))
     last = args.last
     previous = None
     gap = ""

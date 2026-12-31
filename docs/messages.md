@@ -60,32 +60,55 @@ segment, turn and step. Times show 0, 3, 6 or 9 fractional digits, whichever
 is the shortest exact form. `FINAL` and `LATE` are capitalized so they stand
 out without color. `LATE` marks an arrival older than one already displayed.
 
-Headings start in the first column. Message lines are always indented by four
-spaces, so text that resembles a heading stays recognizable as text. Line
-breaks, blank lines and indentation inside a message are kept. Blank lines are
-empty, and those around the whole message are dropped.
+Headings start in the first column. Each sender keeps its color for the
+session. The palette repeats after four senders. Message bodies stay four
+spaces in, even when they contain headings of their own.
 
-On a terminal, rows wrap at its current width, up to 100 columns. A wrapped
-row lines up with the text it continues. Resizing affects later entries only.
-Words longer than a row are cut, tabs become spaces and a wrapped line keeps at
-most half a row of indentation. Headings wrap between parts, never inside a time
-or label. Color marks each stream/role pair and may repeat after four.
-`--color auto` uses the terminal and its `TERM` setting. Use `--color never` to
-keep wrapping without color, or `--plain` to disable both. A nonempty `NO_COLOR`
-disables color even with `--color always`.
+The terminal renders Markdown headings, inline emphasis and code, hanging
+lists, indented and fenced code, and pipe tables with a header separator.
+Narrow tables wrap their cells or become labeled records. Long hashes, paths
+and code lines wrap without shortening. An unfinished fence ends at the message
+boundary. Formatting never carries over to the next speaker.
 
-Pipes and files get plain text without wrapping. Each line with text is four
-spaces followed by the original line, including tabs. Append `| cat` to see
-exact line breaks or copy long commands and links from a terminal. Messages can
-contain blank lines, so select whole entries by their headings instead.
-
-For a live color tail over SSH without allocating a terminal, run
-`ssh host 'cluster-arc messages poem --color always -n 20 -f'`.
+`--plain` keeps the original line breaks, Markdown and tabs without styles or
+wrapping. Body indentation and the blank line below the heading remain. This
+is also the default for a pipe or file. Use it to copy a long command.
+`--color auto` uses the terminal and `TERM`. `--color never` disables styles.
+A nonempty `NO_COLOR` overrides even `--color always`.
 
 Use `--json` for programs. It has the fields of the [record format](#record-format) without the
 ID, optional values as null, normalized UTC time with nine fractional digits, the complete text
 and a boolean late field. Only routed rows add `sender` (equal to `role`),
 `recipient` and `handoff`. JSON is never wrapped or colored.
+
+## Streaming over SSH
+
+From a local terminal, allocate a remote terminal so resizing the window
+changes the width for the next entry. Earlier entries stay in scrollback.
+
+```text
+ssh -t host 'cluster-arc messages poem --follow -n 20'
+```
+
+Without a terminal, request a width and color explicitly.
+
+```text
+ssh host 'cluster-arc messages poem --follow -n 20 --width 120 --color always'
+```
+
+Automatic sizing leaves one column free for terminal wrapping. `--width`
+sets the total column budget, including indentation (minimum 6). An unknown
+terminal size or forced color over a pipe defaults to 100 columns. `--plain`
+and `--json` ignore the width. Terminal fonts can disagree on some Unicode
+character widths.
+
+An authorized job owner can use a separate, compatible reader without
+upgrading the job. From a trusted source directory, run
+`python3 -EBS -m cluster_arc messages /path/to/job -n 20 -f`. The reader
+opens the journal read-only, checks its chain and uses the existing visible
+projections. It needs the same event and packet formats. It never loads the
+job adapter or takes a driver lock. Leave journal recovery to the owning
+runtime. Use the site's authorized viewer for site-specific desk routing.
 
 ## Ordering and repeats
 

@@ -6,7 +6,7 @@ command status job
 command jobs [folder]
 command wait job
 command log job [--last] [--role] [--turn] [--id]
-command messages job [--last] [--follow] [--role] [--handoffs] [--no-handoffs] [--color] [--plain] [--json]
+command messages job [--last] [--follow] [--role] [--handoffs] [--no-handoffs] [--width] [--color] [--plain] [--json]
 command usage job [--meters]
 command verify job
 command pause job [--expect]

@@ -53,9 +53,10 @@ def _sealed(objects, member):
     return member | dict(session=objects.save(text(member["session"], 4096)))
 
 
-class Job:
-    def __init__(self, root, *, adapter=None, expect=None, clock=time.time, wait=None, poll=1.0,
-                 notify=None):
+class _JobFiles:
+    """Open just the records and the rules for reading them."""
+
+    def __init__(self, root, journal):
         self.root = private(Path(root).resolve(), directory=True)
         self.path = self.root / "journal.sqlite"
         if not os.path.lexists(self.path):
@@ -63,9 +64,15 @@ class Job:
             require(not turns.is_dir() or not any(turns.iterdir()),
                     "The journal is missing, but turns ran here. Restore the original journal")
             raise Hold("There is no job in this directory")
-        self.kind = Journal.first(self.path)["plan"]["kind"]
+        self.kind = journal.first(self.path)["plan"]["kind"]
         self.rules = KINDS[self.kind]()
         self.objects = Objects(self.root / "objects")
+
+
+class Job(_JobFiles):
+    def __init__(self, root, *, adapter=None, expect=None, clock=time.time, wait=None, poll=1.0,
+                 notify=None):
+        super().__init__(root, Journal)
         self.clock, self.wait, self.poll = clock, wait, poll
         self.notify = notify or (lambda event: None)
         self.expect = expect    # the receipt an operator based a decision on, checked once

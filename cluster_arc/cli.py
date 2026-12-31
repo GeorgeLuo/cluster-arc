@@ -190,8 +190,10 @@ def execute(args):
         for row in views.overview(args.folder.resolve(), Job):
             show(row)
         return None
-    if verb == "messages" and args.job.is_dir() and not (args.job / "journal.sqlite").exists():
-        return messages.display(messages.Directory(args.job), args)
+    if verb == "messages":
+        if args.job.is_dir() and not (args.job / "journal.sqlite").exists():
+            return messages.display(messages.Directory(args.job), args)
+        return messages.display(messages.JobMessages.open(args.job, handoffs=not args.no_handoffs), args)
     if verb == "create":
         job = Job.create(args.job, decode(file(args.plan)), adapter=args.adapter, work=args.work,
                          goal=args.goal and file(args.goal), inputs=args.inputs,
@@ -211,8 +213,6 @@ def execute(args):
         view = views.rest(job, time.sleep)
         show(view)
         return 2 if view["state"] == "held" else 0
-    if verb == "messages":
-        return messages.display(messages.JobMessages(job, handoffs=not args.no_handoffs), args)
     if verb == "ask":
         key, _ = job.ask(args.role, stdin(), key=args.id, profile=args.profile)
         show(dict(id=key, role=args.role), sys.stderr)
