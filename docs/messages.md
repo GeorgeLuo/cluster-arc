@@ -14,7 +14,8 @@ cluster-arc messages poem --json
 `messages` merges the visible progress and final answers of every role by time. Add
 `--follow` to keep reading, also for roles that join later. `-n 0 --follow` shows only what
 is new. Press Ctrl-C to leave. The viewer cannot start, steer or slow down anything, so any
-number of people can watch.
+number of people can watch. `cluster-arc tui` shows the same [on one screen](tui.md), next to
+what each role is doing.
 
 When one agent hands something to another, the heading shows both, such as
 `poem/lead  -> writer  assignment` and `poem/writer  -> lead  reply`. That covers dispatches, tasks,

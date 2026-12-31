@@ -14,7 +14,8 @@ or a finished job are not affected.
 ## Settle, retry or drop
 
 `cluster-arc status JOB` names the held turn and the reason, and `cluster-arc log JOB`
-lists every event that led there. There are three ways on.
+lists every event that led there. There are three ways on. The menu of
+[`cluster-arc tui`](tui.md) has them too.
 
 | Command | Use it when |
 | --- | --- |

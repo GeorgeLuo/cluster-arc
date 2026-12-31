@@ -136,7 +136,7 @@ def rest(job, sleep):
 def _rows(job):
     """Yield (event, receipt, the turn it is about, state before it, state after it)."""
     before = None
-    with Journal(job.path, job.rules) as journal:
+    with job.journal() as journal:
         for row, receipt, s in journal.walk():
             role = row["data"].get("role")
             turn = role and ((before or s)["active"].get(role) or s["active"].get(role))

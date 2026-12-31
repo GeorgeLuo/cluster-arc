@@ -10,7 +10,7 @@ INDENT = " " * 4
 MIN_WIDTH = len(INDENT) + 2  # room for at least one wide character
 _FALLBACK = 100
 # Red reads as an error and blue is faint on many dark themes. Colors repeat after four.
-_HUES = "1;36", "1;33", "1;35", "1;32"
+HUES = "1;36", "1;33", "1;35", "1;32"
 _BOLD = "1"
 MARKER = r"(?:[-*+\u2022]|[0-9]{1,9}[.)]) +"
 _LEAD = re.compile(rf"( *)({MARKER})?")
@@ -147,5 +147,5 @@ class Terminal:
         auto = tty and os.environ.get("TERM", "dumb") != "dumb"
         if not os.environ.get("NO_COLOR") and (
                 self.color == "always" or self.color == "auto" and auto):
-            style["hue"] = self.hues.setdefault((stream, role), _HUES[len(self.hues) % len(_HUES)])
+            style["hue"] = self.hues.setdefault((stream, role), HUES[len(self.hues) % len(HUES)])
         return style

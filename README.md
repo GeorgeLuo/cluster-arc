@@ -11,7 +11,7 @@ one of them has checked and you can trace.
   nobody can tell what happened to a turn, it is held for you and not repeated.
 * **Members that stay.** Every conversation remains available. Ask the reviewer
   a question next week, or give it a seat in the next team with all it remembers.
-* **You stay in charge.** Watch everyone in one timeline. Pause, tell a role
+* **You stay in charge.** Watch everyone on one screen. Pause, tell a role
   something while it works, give its seat to another model, or rerun a single
   failed turn without the rest of the team noticing.
 * **Any model or CLI.** You supply one small adapter. The rest is plain Python
@@ -66,6 +66,10 @@ $ cluster-arc wait release-notes
 is it waiting for me? `jobs` shows the same for every job in a directory. `wait`
 returns when a job is finished or needs you, with exit code 2 if a turn is held.
 
+`cluster-arc tui` puts all of this [on one screen](docs/tui.md). It lists your jobs,
+follows what the agents say, and offers what you can do about each of them. It
+changes nothing until you choose an action there and confirm it.
+
 ## Three kinds of job
 
 | Kind | Use it for |
@@ -92,6 +96,7 @@ is evidence, or your word, that nothing came of it.
 
 ## More
 
+* [Watch and control jobs on one screen](docs/tui.md)
 * [Steer a team](docs/teams.md#steer-a-running-team) at work, or a lead that waits for its workers
 * [Give a seat to another agent](docs/members.md#give-a-seat-to-another-agent), with or without the history
 * [Follow what the agents say](docs/messages.md) and to whom, live or as JSON
