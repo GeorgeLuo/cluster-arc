@@ -35,6 +35,7 @@ class Turn:
     folder: Path            # private evidence of this attempt, with the turn as request.json
     work: Path              # shared working directory
     inbox: Path             # JSON Lines, what arrives for this attempt while it runs
+    history: dict | None = None  # one read-only file for a long first-prompt handoff
 
 
 class Inbox:
@@ -174,6 +175,24 @@ class Adapter:
         """Confirm that nobody else writes to this conversation. Return its position."""
         raise Hold("This adapter cannot confirm that a conversation is free")
 
+    def check_profile(self, role, profile):
+        """Reject an unsupported replacement before the swap. No calls or side effects."""
+
+    def session_log(self, role, session, position):
+        """Optionally export visible messages through exactly this verified position.
+
+        Return a dict with session, position and chronological messages (speaker, kind, text).
+        None selects the journal projection for a conversation begun in this job.
+        """
+
+    def history_path(self, role, profile, path):
+        """Name the absolute path where this worker can read just this file.
+
+        Called at swap and again before delivery. A sandbox adapter must also expose
+        and check the read-only file in run before submitting the turn.
+        """
+        raise Hold("This adapter cannot deliver a long session log")
+
     def start(self, command, log):
         """Start the job's driver in the background, independent of this terminal."""
         with open(log, "ab") as out:
@@ -183,6 +202,8 @@ class Adapter:
 def request(turn):
     """The JSON form of a turn, for programs and people."""
     data = asdict(turn)
+    if turn.history is None:
+        del data["history"]
     return data | dict(prompt=turn.prompt.decode(), choices=list(turn.choices),
                        folder=str(turn.folder), inbox=str(turn.inbox), work=str(turn.work))
 
@@ -235,10 +256,17 @@ class Command(Adapter):
     it can still print a return with the status continue.
     """
 
-    def run(self, turn, say):
-        argv = turn.profile.get("command")
+    def history_path(self, role, profile, path):
+        return str(path)   # The trusted program runs locally as this user.
+
+    def check_profile(self, role, profile):
+        argv = profile.get("command")
         require(type(argv) is list and argv and all(type(part) is str for part in argv),
                 "The profile needs a command, given as a list")
+
+    def run(self, turn, say):
+        self.check_profile(turn.role, turn.profile)
+        argv = turn.profile["command"]
         process.start(turn.folder, argv, stdin=canonical(request(turn)) + b"\n", cwd=turn.work)
         answer = None
         for line in process.lines(turn.folder):

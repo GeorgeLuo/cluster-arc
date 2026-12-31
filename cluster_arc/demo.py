@@ -11,6 +11,9 @@ from .records import Hold, directory, load, put
 
 
 class Demo(Adapter):
+    def history_path(self, role, profile, path):
+        return str(path)
+
     def run(self, turn, say):
         handle = turn.session or f"{turn.role}-{secrets.token_hex(4)}"
         path = directory(self.storage / "demo") / (handle + ".json")

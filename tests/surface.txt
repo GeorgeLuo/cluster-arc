@@ -16,6 +16,7 @@ command note job [--expect] role [--turn] [--id]
 command notes job [role] [--id]
 command clear job [--expect] note reason
 command configure job [--expect] plan
+command swap job [--expect] role profile [--resume] [--include-inputs]
 command effort job [--expect] role [level] [--reset]
 command upgrade job [--expect] [--adapter] [--check] [--review]
 command settle job [--expect] role [--check]
@@ -33,14 +34,14 @@ command admit job [--expect] role
 command retire job [--expect] role reason
 command receive job file
 prints check: adapter changes checkpoint driver installed paused receipt release review
-prints log: at attempt choice effort event key notes receipt role seq turn workers
+prints log: at attempt choice effort event include_inputs key notes partial profile receipt resume role seq sha256 source turn workers
 prints notes: about at by note receipts role state text turn turns
-prints status: active approval driver finished job kind last members open_notes paused phase questions receipt release reports round seq state step stopped waiting_for work worker_efforts
+prints status: active approval driver finished job kind last members open_notes paused phase questions receipt release replacements reports round seq state step stopped waiting_for work worker_efforts worker_profiles
 prints usage: meters roles
 prints verify: attempts checkpoint events objects receipt release verified
-events desk: admit ask cancel clear configure continue drop enroll hold interrupt limit note pause release resume retire retry settle start upgrade
-events flow: ask cancel clear configure continue drop hold interrupt issue limit note pause release resume retry settle start upgrade
-events team: ask cancel clear configure continue decide drop hold interrupt issue limit note pause release restore resume retry settle start upgrade
+events desk: admit ask cancel clear configure continue drop enroll hold interrupt limit note pause release resume retire retry settle start swap upgrade
+events flow: ask cancel clear configure continue drop hold interrupt issue limit note pause release resume retry settle start swap upgrade
+events team: ask cancel clear configure continue decide drop hold interrupt issue limit note pause release restore resume retry settle start swap upgrade
 cluster_arc.Adapter(root)
 cluster_arc.Adapter.run(turn, say)
 cluster_arc.Adapter.inspect(turn)
@@ -48,6 +49,9 @@ cluster_arc.Adapter.interrupt(turn, force)
 cluster_arc.Adapter.meter(profile)
 cluster_arc.Adapter.fork(role, session, position, target, new_role)
 cluster_arc.Adapter.adopt(role, session)
+cluster_arc.Adapter.check_profile(role, profile)
+cluster_arc.Adapter.session_log(role, session, position)
+cluster_arc.Adapter.history_path(role, profile, path)
 cluster_arc.Adapter.start(command, log)
 cluster_arc.Continue: session profile usage position proof heard
 cluster_arc.Done: session profile text usage position choice tasks resolved proof heard until told
@@ -64,6 +68,7 @@ cluster_arc.Job.resume()
 cluster_arc.Job.note(role, body, *, key=, turn=)
 cluster_arc.Job.clear(note, reason)
 cluster_arc.Job.configure(plan)
+cluster_arc.Job.swap(role, profile, *, resume=, include_inputs=)
 cluster_arc.Job.effort(role, level)
 cluster_arc.Job.upgrade(adapter=, *, check=, review=)
 cluster_arc.Job.decide(choice, body)
@@ -84,10 +89,12 @@ cluster_arc.Limited: detected started reset session position usage proof heard
 cluster_arc.Pending
 cluster_arc.Refused: reason proof session position
 cluster_arc.Running:
-cluster_arc.Turn: id role kind number attempt profile session position prompt choices code folder work inbox
+cluster_arc.Turn: id role kind number attempt profile session position prompt choices code folder work inbox history
 cluster_arc.Unsent: proof session
 cluster_arc.duplicate(source, target, goal, *, carry=, adapter=, **options)
 adapters.Command(root)
+adapters.Command.history_path(role, profile, path)
+adapters.Command.check_profile(role, profile)
 adapters.Command.run(turn, say)
 adapters.Command.inspect(turn)
 adapters.Command.interrupt(turn, force)

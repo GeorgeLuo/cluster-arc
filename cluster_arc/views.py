@@ -2,13 +2,21 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 
+from . import handoff
 from .journal import Journal
-from .records import Hold, busy, digest, hashfile, require, scan
+from .records import Hold, busy, digest, hashfile, require, scan, sha
 from .turns import late_notes, open_notes
 
 
 def _clock(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
+
+
+def _replacement(profile, history):
+    view = dict(profile=profile, resume=bool(history))
+    if history:
+        view.update({key: history[key] for key in ("source", "partial", "include_inputs", "sha256")})
+    return view
 
 
 def _reason(job, turn):
@@ -96,8 +104,13 @@ def status(job):
         view["origin"] = s["origin"]["name"]
     if s["carried"]:
         view["carried"] = {role: "{job}:{role}".format(**source) for role, source in s["carried"].items()}
+    if s.get("replacements"):
+        view["replacements"] = {r: _replacement(job.rules.role(s, r)["profile"], log)
+                                for r, log in s["replacements"].items()}
     if job.kind == "team":
         view["worker_efforts"] = dict(s["plan"].get("worker_efforts", {}))
+        if s["plan"].get("worker_profiles"):
+            view["worker_profiles"] = s["plan"]["worker_profiles"]
     return view
 
 
@@ -150,6 +163,8 @@ def log(job, last=None, *, role=None, turn=None, question=None):
             shown["told"] = sorted(data["told"])
         if row["kind"] == "configure" and "effort" in data:
             shown["effort"] = data["effort"]
+        if row["kind"] == "swap":
+            shown.update(_replacement(data["profile"], data["history"]))
         if role in (None, data.get("role")) and turn in (None, shown.get("turn")) and question in (
                 None, data.get("key") if row["kind"] == "ask" else about and about.get("key")):
             rows.append(dict(seq=row["seq"], at=row["utc"], event=row["kind"], **shown, receipt=receipt))
@@ -254,6 +269,8 @@ def usage(job, meters=False):
 
 def _pins(data):
     """Yield every saved object that one event refers to."""
+    if data.get("history"):
+        yield "history", data["history"]["sha256"]
     for key in ("request", "report", "evidence", "session", "position", "goal", "inputs",
                 "snapshot", "discard", "text", "review"):
         if data.get(key):
@@ -277,7 +294,13 @@ def verify(job):
     checked, evidence, refusals = set(), {}, {}
     with Journal(job.path, job.rules) as journal:
         s = journal.check()
-        for row, _ in journal.events():
+        before = None
+        for row, _, after in journal.walk():
+            if row["kind"] == "start" and "request" in row["data"]:
+                role = row["data"]["role"]
+                raw = handoff.prompt(job, before["replacements"][role], before["active"][role]["task"])
+                require(sha(raw) == row["data"]["request"], "The handoff prompt changed")
+            before = after
             for key, pin in _pins(row["data"]):
                 if pin not in checked:
                     job.objects.read(pin)

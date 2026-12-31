@@ -182,7 +182,8 @@ class Packet:
         return self.report("dispatch", entry)
 
     def compose(self, spec, *parts, choices):
-        arrives = self.role in self.s["carried"] and self.role not in self.s["latest"]
+        arrives = (self.role in self.s["carried"] and self.role not in self.s["latest"]
+                   and self.role not in self.s.get("swaps", {}))
         return _join(CARRIED if arrives else "", spec.get("instructions"), *parts,
                      steering(self.job, self.s, self.notes),
                      answer_format(self.job.kind, choices, self.code))
@@ -256,7 +257,8 @@ def _lead(job, s, choices):
     parts = ["You are the lead of a team. You carry out the current dispatch through workers, then "
              "report to the arbiter. You do not decide whether the goal is met.",
              _places(job, s, True), f"## Dispatch for round {s['round']}", packet.dispatch()]
-    waiting = sorted(s["carried"].keys() - s["latest"].keys() - {*CONTROLLERS})
+    waiting = sorted(s["carried"].keys() - s["latest"].keys() - {*CONTROLLERS}
+                     - s.get("swaps", {}).keys())
     if waiting:
         parts.append("These workers bring a conversation from earlier work: " + ", ".join(waiting)
                      + ". Use the same name to go on with one of them.")

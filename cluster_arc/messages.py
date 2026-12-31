@@ -208,7 +208,13 @@ class Spool:
     def __init__(self, job, s, turn):
         self.path = job.root / "messages" / (turn["role"] + ".jsonl")
         self.count = 0
+        self.start = self.size = 0
+        self.seal = hashlib.sha256()
         self.base = dict(place(job, turn), id=turn["id"], phase="progress")
+
+    def receipt(self):
+        """Pin the visible slice this attempt produced, without trusting a later tail."""
+        return dict(start=self.start, size=self.size, sha256=self.seal.hexdigest())
 
     def __call__(self, text):
         if not isinstance(text, str) or not text.strip():
@@ -216,8 +222,13 @@ class Spool:
         self.count += 1
         row = self.base | dict(id=f"{self.base['id']}:{self.count}", step=self.count,
                                time=datetime.now(timezone.utc).isoformat(), text=visible_text(text))
+        raw = json.dumps(row, ensure_ascii=False).encode() + b"\n"
         with open(os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "ab") as out:
-            out.write(json.dumps(row, ensure_ascii=False).encode() + b"\n")
+            if not self.size:
+                self.start = out.seek(0, os.SEEK_END)
+            out.write(raw)
+        self.size += len(raw)
+        self.seal.update(raw)
 
 
 def place(job, turn):
@@ -244,6 +255,21 @@ def _task(job, before, worker, task):
         if body.strip():
             return body
     return None
+
+
+def routes(job, row, before, after):
+    """Only the lead's actual, addressed handoffs. Also used for a seat's history."""
+    routed = {}
+    for worker, task in row["data"].get("tasks", {}).items():
+        # A stop while the lead was deciding can suppress the whole assignment.
+        issued = after["active"].get(worker)
+        if (issued and issued["kind"] == "work" and issued["opened"] == row["seq"]
+                and issued["task"] == task["request"]):
+            routed["assignment", worker] = _task(job, before, worker, task)
+    for worker, key in row["data"].get("told", {}).items():
+        if worker in before["active"]:  # A worker that already returned cannot hear it.
+            routed["note", worker] = job.objects.read(key).decode()
+    return routed
 
 
 def _intro(report, turn, routes):
@@ -306,22 +332,13 @@ class JobMessages:
         self.callers[key] = sender
 
     def _plan(self, row, receipt, s, turn, report):
-        routes = {}
-        for worker, task in row["data"].get("tasks", {}).items():
-            # A stop while the lead was deciding can suppress the whole assignment.
-            issued = s["active"].get(worker)
-            if (issued and issued["kind"] == "work" and issued["opened"] == row["seq"]
-                    and issued["task"] == task["request"]):
-                routes["assignment", worker] = _task(self.job, self.state, worker, task)
-        for worker, key in row["data"].get("told", {}).items():
-            if worker in self.state["active"]:  # A worker that already returned cannot hear it.
-                routes["note", worker] = self.job.objects.read(key).decode()
+        routed = routes(self.job, row, self.state, s)
         where = place(self.job, turn)
-        intro = _intro(report, turn, routes) if routes else report
+        intro = _intro(report, turn, routed) if routed else report
         has_intro = bool(intro.strip())
         if has_intro:
             yield Message(receipt, row["utc"], phase="final", text=intro, **where)
-        for (kind, worker), body in routes.items():
+        for (kind, worker), body in routed.items():
             yield Handoff(f"{receipt}:{kind}:{worker}", row["utc"], **where,
                           phase="message" if has_intro else "final",
                           text=body or "[assignment text unavailable]",

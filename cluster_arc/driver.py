@@ -9,6 +9,7 @@ import fcntl
 import threading
 import traceback
 
+from . import handoff
 from .adapters import Continue, Done, Limited, Refused, Running, Unsent, request, returned
 from .messages import Spool
 from .packets import (LIMIT, NOTED, REFUSED, SEGMENT, UNREADABLE, Unreadable, check_plan, compose,
@@ -167,21 +168,25 @@ class Driver:
                 if limit:
                     job.record(journal, s, "limit", role=role, id=key, **self._limited(turn, limit))
                     return
+                start = dict(role=role, id=key, **handoff.prepare(job, s, turn))
+                if "request" in start:
+                    turn = job.rules.on_start(s, start, now())["active"][role]
                 view = job.view(s, turn)
                 # As long as the folder has this name, the adapter was not called.
                 ready = directory(job.root / "turns" / ("." + key))
                 put(ready / "request.json", request(view))
                 # Written before the effect. From here on only evidence can say
                 # whether the attempt reached anyone.
-                s = job.record(journal, s, "start", role=role, id=key)
+                s = job.record(journal, s, "start", **start)
                 ready.rename(view.folder)
                 syncdir(view.folder.parent)
+            spool = Spool(job, s, turn)
             try:
-                outcome = job.adapter.run(view, Spool(job, s, turn))
+                outcome = job.adapter.run(view, spool)
             except Exception as exc:
                 outcome = exc
             if not isinstance(outcome, Running):
-                self.absorb(role, key, outcome)
+                self.absorb(role, key, outcome, progress=spool.receipt())
         except Exception as exc:
             self.failure = exc
         finally:
@@ -202,7 +207,7 @@ class Driver:
 
     # Results
 
-    def absorb(self, role, key, outcome, *, strict=False):
+    def absorb(self, role, key, outcome, *, strict=False, progress=None):
         """Record what became of an attempt. Anything unexplained holds the turn.
 
         With strict, an operator is asking and an unusable outcome is an error.
@@ -215,7 +220,7 @@ class Driver:
             try:
                 if isinstance(outcome, Exception):
                     raise outcome
-                kind, data = self._event(s, turn, outcome, strict)
+                kind, data = self._event(s, turn, outcome, strict, progress)
                 before, s = s, job.record(journal, s, kind, role=role, id=key, **data)
                 for note in s["notes"].keys() - before["notes"].keys():
                     job.post(s, note)
@@ -261,13 +266,13 @@ class Driver:
         notes = [key for key in late_notes(s, turn) if key not in heard]
         return self._with(notes, follow_up(self.job, s, turn, lead, notes))
 
-    def _event(self, s, turn, outcome, strict):
+    def _event(self, s, turn, outcome, strict, progress=None):
         """Turn an adapter's outcome into the one event it justifies."""
         if isinstance(outcome, Limited):
             started = int(datetime.fromisoformat(turn["started"]).timestamp())
             require(started <= outcome.detected <= int(self.job.clock()) + 1,
                     "The usage limit was not observed during this attempt")
-            return "limit", self._limited(turn, outcome) | self._heard(s, turn, outcome)
+            return "limit", self._limited(turn, outcome, progress) | self._heard(s, turn, outcome)
         if isinstance(outcome, (Unsent, Refused)):
             return self._empty(s, turn, outcome, strict)
         require(isinstance(outcome, (Continue, Done)), "Nothing explains how this attempt ended")
@@ -275,7 +280,7 @@ class Driver:
         waiting = [key for key in late_notes(s, turn) if key not in heard.get("heard", ())]
         if isinstance(outcome, Continue):
             shared = self._answered(turn, outcome) | heard | dict(
-                evidence=self.job.evidence(turn, proof=outcome.proof))
+                evidence=self.job.evidence(turn, proof=outcome.proof, progress=progress))
             stopped = dict(stopped=True) if turn.get("interrupted") else {}
             if stopped and not waiting and not strict:
                 # Nobody asked for more, so a question ends here and the next one can begin.
@@ -286,7 +291,7 @@ class Driver:
         require(type(outcome.text) is str and outcome.text.strip()
                 and len(outcome.text.encode()) <= LONGEST_ANSWER, "There is no usable final answer")
         shared = self._answered(turn, outcome) | heard
-        shared["evidence"] = self.job.evidence(turn, proof=outcome.proof,
+        shared["evidence"] = self.job.evidence(turn, proof=outcome.proof, progress=progress,
                                                answer=self.job.objects.save(outcome.text))
         if waiting:
             # No result counts before the role has read what the operator told it meanwhile.
@@ -356,11 +361,11 @@ class Driver:
             self.job.notify(dict(event="unusable usage report"))
             return None
 
-    def _limited(self, turn, outcome):
+    def _limited(self, turn, outcome, progress=None):
         session = outcome.session and self.job.objects.save(outcome.session)
         return dict(detected=outcome.detected, started=outcome.started, reset=outcome.reset,
                     session=session, position=self._position(outcome), usage=self._usage(outcome),
-                    evidence=self.job.evidence(turn, proof=outcome.proof))
+                    evidence=self.job.evidence(turn, proof=outcome.proof, progress=progress))
 
     def _decision(self, s, turn, outcome):
         choices = self.job.rules.choices(s, turn)

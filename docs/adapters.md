@@ -370,3 +370,58 @@ cluster-arc drain by-hand
 The job is paused here so that it ends with this answer. If no answer is going to come,
 `cluster-arc interrupt JOB ROLE` withdraws the request. The turn is then held, and you can
 drop it or send it again.
+
+## Replacement history
+
+[Swapping a seat](members.md#replace-a-seat) leaves the job's adapter installed.
+Route by the complete `turn.profile` and honor `session=None` and `position=None`
+even if you have a cache keyed by role. Create a genuinely new conversation on
+first use. Report the observed profile, independent session and position.
+Reject unsupported settings before sending. Preserve the predecessor's store
+and use distinct handles across providers. An adapter upgrade is needed first
+if the existing adapter cannot do this. Never infer that a request was unsent.
+Implement `check_profile(self, role, profile)` to raise `Hold` for unsupported
+settings before a swap commits. Keep this check local and free of effects.
+
+The optional read-only `session_log(self, role, session, position)` runs under
+the paused writer lock only for `--resume`. Return `None` for the built-in
+partial journal view of a local conversation. An adapter that owns a fuller
+log should verify the exact session and non-null end position against its
+sealed evidence and return the following shape in chronological order.
+
+```json
+{
+  "session": "example",
+  "position": {"end": 3},
+  "messages": [
+    {"speaker": "user", "kind": "input", "text": "Which box is fragile?"},
+    {"speaker": "agent", "kind": "progress", "text": "Checking the labels."},
+    {"speaker": "agent", "kind": "answer", "text": "The blue one."}
+  ]
+}
+```
+
+Supply the full **visible** working conversation starting with its first
+instruction. Arc requires a shareable instruction followed by an outcome.
+Mark private questions and operator direction as `input`. Arc withholds them
+without `--include-inputs`.
+For a verified, transferable incoming task use `assignment`, `dispatch` or
+`note`. These are addressed handoffs, never a way to relabel operator inputs.
+Do not return raw requests, prior bootstrap logs, transcripts of other seats,
+credentials, tool traces or hidden reasoning. Raise `Hold` if provenance,
+completeness or disclosure is uncertain. The core checks the returned identity,
+position, message shape and visible text. The adapter owns source verification.
+
+Arc embeds up to 16 KiB of JSON Lines. Above that it pins the entire log
+(up to 64 MiB) as one private file. `history_path(self, role, profile, path)`
+must return the absolute path the replacement can read. Arc calls it at swap
+and rechecks it before sending. The local `command` adapter uses the file
+directly. Other integrations must explicitly support file delivery.
+
+For this first request only, `turn.history` (also `history` in command JSON)
+includes the host `path`, worker `location` and `sha256`. Map **only that
+file**, read-only, at the given location. Check the complete digest and actual
+read access inside the worker environment before sending. Never expose the
+object directory or rely on an inaccessible host path. Keep the mapping
+available for the attempt and its evidence for recovery. Pass `turn.prompt`
+unchanged and do not prepend history yourself.

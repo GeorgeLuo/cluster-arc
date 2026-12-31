@@ -17,7 +17,7 @@ comes with a new event or a new optional field. tests/journals keeps examples.
 import re
 
 from .checks import count, fields, label, name, pin, settings, text
-from .records import Hold, digest, require
+from .records import Hold, canonical, digest, require
 from .usage import aggregate, normalize
 
 CORRECTIONS = 2     # times that an unreadable answer goes back to its author
@@ -54,6 +54,16 @@ def role_settings(value, optional=()):
         text(value["instructions"], 256 << 10)
     if value.get("backup") is not None:
         require(settings(value["backup"]) != value["profile"], "A backup needs another profile")
+
+
+def target(profile):
+    """A replacement takes a complete runtime profile, never a conversation handle."""
+    text(settings(profile).get("model"), 256)
+    for key in ("provider", "effort"):
+        if key in profile:
+            text(profile[key], 256)
+    require(not profile.keys() & {"session", "position"}, "A replacement must start fresh")
+    return profile
 
 
 def plan_limits(plan):
@@ -238,6 +248,10 @@ class Rules:
             require(session == turn["session"], "The answer came from another conversation")
         else:
             require(session not in s["seen"], "A fresh turn reused a known conversation")
+        if role in s.get("replacements", {}):
+            require("profile" not in d or canonical(d["profile"]) == canonical(turn["profile"]),
+                    "The replacement ran with other settings than requested")
+            s = s | dict(replacements=without(s["replacements"], role))
         if d.get("position") is not None:
             pin(d["position"])
         report = d.get("usage")
@@ -259,9 +273,48 @@ class Rules:
 
     # Events shared by every job
 
+    def replace(self, s, role, profile):
+        """Keep the job's instructions and routing. Never inherit the old runtime or backup."""
+        spec = self.role(s, role)
+        require(spec.get("session") != "fresh", "This role starts fresh on every step")
+        roles = s["plan"]["roles"] | {role: without(spec, "backup") | dict(profile=profile)}
+        return s | dict(plan=self.check(s["plan"] | dict(roles=roles)))
+
+    def on_swap(self, s, d, at):
+        fields(d, ("role", "profile", "session", "position", "history"))
+        role = name(d["role"])
+        require(s["paused"], "Pause the job first")
+        require(not any(t["status"] == "running" for t in s["active"].values()),
+                "Wait for running turns to settle")
+        require(role not in s["active"], "This role has an unfinished turn")
+        kept = s["sessions"].get(role)
+        require(kept and (kept["id"], kept["position"]) == (d["session"], d["position"]),
+                "This role needs its current retained conversation")
+        if d["history"] is not None:
+            history = fields(d["history"], ("sha256", "source", "location", "partial", "include_inputs"))
+            pin(history["sha256"])
+            require(history["source"] in ("journal", "adapter"), "Unknown history source")
+            require(type(history["partial"]) is bool and type(history["include_inputs"]) is bool
+                    and (history["partial"] or history["source"] == "adapter"), "Invalid history scope")
+            if history["location"] is not None:
+                require(text(history["location"], 4096).startswith("/") and
+                        history["location"].isprintable(), "Expected an absolute session log path")
+        after = self.replace(s, role, target(d["profile"]))
+        return after | dict(sessions=without(s["sessions"], role),
+                            switched=[r for r in s["switched"] if r != role],
+                            swaps=s.get("swaps", {}) | {role: s["seq"] + 1},
+                            replacements=s.get("replacements", {}) | {role: d["history"]})
+
     def on_start(self, s, d, at):
-        fields(d, ("role", "id"))
+        fields(d, ("role", "id"), ("request",))
         turn = self.active(s, d, "issued")
+        history = s.get("replacements", {}).get(turn["role"])
+        first = history is not None and "history" not in turn
+        require(("request" in d) == first, "Only a first handoff can change the starting request")
+        if first:
+            require(not turn["session"] and turn["request"] == turn["task"] != pin(d["request"]),
+                    "Start a replacement with its history and original task")
+            turn = turn | dict(history=history, request=d["request"], task=d["request"])
         require(not self.closed(s, turn), "Admission is closed")
         s = s | dict(started=s["started"] + (turn["kind"] != "ask"))
         return self.update(s, without(turn, "refusal"), status="running", started=at)
@@ -498,6 +551,9 @@ class Rules:
             except Hold:
                 return None
 
+        for r in s.get("replacements", {}):
+            require(canonical(self.role(s, r)) == canonical(self.role(after, r)),
+                    "A pending replacement keeps its settings")
         changed = [r for r in {**s["sessions"], **s["active"]} if profile(s, r) != profile(after, r)]
         require(not set(changed) & s["active"].keys(),
                 "A role with an unfinished turn keeps its profile")

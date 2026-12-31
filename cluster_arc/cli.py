@@ -31,6 +31,7 @@ steer
   note JOB ROLE           tell a role something, even while it works
   notes JOB               show notes             clear JOB NOTE REASON
   configure JOB PLAN      change future turns    upgrade JOB  accept changed code
+  swap JOB ROLE PROFILE   replace an idle seat, optionally with --resume
   effort JOB ROLE LEVEL   change one idle worker's effort, or use --reset
 
 when an attempt is uncertain
@@ -49,7 +50,7 @@ teams and members
   retire JOB ROLE REASON  give it up             receive JOB FILE deliver an outside return
 """
 
-CHANGES = ("pause", "resume", "note", "clear", "configure", "effort", "upgrade", "settle", "retry", "drop",
+CHANGES = ("pause", "resume", "note", "clear", "configure", "swap", "effort", "upgrade", "settle", "retry", "drop",
            "interrupt", "restore", "dispatch", "approve", "enroll", "admit", "retire")
 
 
@@ -108,10 +109,17 @@ def parser():
     verb("clear", "Close a note.", "note", "reason")
     verb("configure", "Use a new plan for future turns of a paused job.").add_argument(
         "plan", type=Path)
+    swap = verb("swap", "Replace a retained role in a drained job. The next real turn starts a new "
+                "conversation. Review the receipt with status first.", "role")
+    swap.add_argument("profile", type=Path, help="JSON file with the complete target profile including model")
+    swap.add_argument("--resume", action="store_true",
+                      help="freeze the predecessor's visible history for the first prompt only")
+    swap.add_argument("--include-inputs", action="store_true",
+                      help="with --resume, authorize sharing this conversation's private operator inputs")
     effort = verb("effort", "Choose the effort of an idle team worker for future turns, "
                   "keeping its conversation.", "role").add_mutually_exclusive_group(required=True)
     effort.add_argument("level", nargs="?", help="lowercase level supported by the worker adapter")
-    effort.add_argument("--reset", action="store_true", help="use the shared worker profile again")
+    effort.add_argument("--reset", action="store_true", help="use the worker’s base profile again")
     accept = verb("upgrade", "Accept the installed code for a paused job.")
     accept.add_argument("--adapter", help="also switch to this adapter")
     accept.add_argument("--check", action="store_true",
@@ -251,6 +259,8 @@ def execute(args):
         "note": lambda: job.note(args.role, stdin(), key=args.id, turn=args.turn),
         "clear": lambda: job.clear(args.note, args.reason),
         "configure": lambda: job.configure(decode(file(args.plan))),
+        "swap": lambda: job.swap(args.role, decode(file(args.profile)), resume=args.resume,
+                                 include_inputs=args.include_inputs),
         "effort": lambda: job.effort(args.role, args.level),
         "upgrade": lambda: job.upgrade(args.adapter, review=args.review),
         "settle": lambda: job.settle(args.role),

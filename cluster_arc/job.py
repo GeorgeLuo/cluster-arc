@@ -19,6 +19,7 @@ import secrets
 import sys
 import time
 
+from . import handoff
 from .adapters import (Adapter, Continue, Done, Limited, Refused, Running, Turn, Unsent, load_adapter,
                        outcome, package_release)
 from .checks import label, name, text
@@ -213,7 +214,8 @@ class Job(_JobFiles):
             position=self.objects.load(kept["position"]) if kept and kept["position"] else None,
             prompt=self.objects.read(turn["request"]), choices=self.rules.choices(s, turn),
             code=code(turn), folder=self.root / "turns" / turn["id"], work=Path(s["work"]),
-            inbox=self.root / "turns" / turn["id"] / "inbox.jsonl")
+            inbox=self.root / "turns" / turn["id"] / "inbox.jsonl",
+            history=handoff.attachment(self, turn))
 
     # Conversations that move to another job
 
@@ -402,6 +404,31 @@ class Job(_JobFiles):
         type(self.rules).check(plan)
         return self._configure(plan=plan)
 
+    def swap(self, role, profile, *, resume=False, include_inputs=False):
+        """Replace one paused job's idle seat. The next real task starts a fresh conversation.
+
+        With resume, freeze the predecessor's visible log now for that first prompt.
+        Sharing private operator direction also requires include_inputs.
+        Pass expect to Job to bind the change to a reviewed receipt.
+        """
+        from .views import verify
+        require(type(resume) is bool, "Choose whether to resume from the session log")
+        require(type(include_inputs) is bool and (not include_inputs or resume),
+                "Only share operator inputs with --resume")
+        with exclusive(self.root / "driver.lock"), self.change() as (journal, s):
+            s = journal.replay()  # Use the sealed cut even if a caller kept and edited a state dict.
+            kept = s["sessions"].get(name(role))
+            require(kept, "This role has no retained conversation to replace")
+            data = dict(role=role, profile=deepcopy(profile), session=kept["id"],
+                        position=kept["position"], history=None)
+            self.rules.on_swap(s, data, None)  # Check eligibility before asking for any log.
+            self.check_release()
+            require(verify(self)["receipt"] == s["receipt"], "The job changed during verification")
+            self.adapter.check_profile(role, deepcopy(data["profile"]))
+            if resume:
+                data["history"] = handoff.freeze(self, journal, role, kept, data["profile"], include_inputs)
+            return self.record(journal, s, "swap", **data)
+
     def effort(self, role, level):
         """Set one idle team worker's future effort. None restores the shared default."""
         require(self.kind == "team", "Only teams have workers")
@@ -414,7 +441,8 @@ class Job(_JobFiles):
         with self.change() as (journal, s):
             # Older readers cannot replay these fields. Check the package under the
             # same lock as the change, without importing or starting any adapter.
-            if "effort" in data or "worker_efforts" in data["plan"] or "worker_efforts" in s["plan"]:
+            if "effort" in data or {"worker_efforts", "worker_profiles"} & (
+                    data["plan"].keys() | s["plan"].keys()):
                 require(self.objects.load(s["release"])[0] == package_release(),
                         "Use the job's pinned version or upgrade it before setting worker effort")
             return self.record(journal, s, "configure", **data)

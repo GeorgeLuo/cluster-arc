@@ -60,6 +60,7 @@ The plan describes the three roles.
 | `profile` | Settings for your adapter. The harness does not interpret them, but the adapter must report that it really used them. |
 | `instructions` | Optional text at the start of each request to that role. |
 | `backup` | Optional second profile that takes over when a usage limit stops the first. |
+| `worker_profiles` | Optional top-level map of worker names to complete profiles, maintained by [swap](members.md#replace-a-seat). |
 | `worker_efforts` | Optional top-level map from individual worker names to effort levels. |
 | `parallel` | Most workers at a time. The default is 4. |
 | `window` | Length of a usage window in seconds, used when the provider does not report a reset. |
@@ -154,7 +155,10 @@ cluster-arc effort poem writer --reset
 Use a worker already assigned, [carried](members.md#give-a-member-a-seat-in-another-job)
 or named in the map. The worker must be idle. Other roles can keep working.
 Use `--expect RECEIPT` from `status` to refuse a change if the job moved on.
-`--reset` removes the override. A full plan replacement also removes omitted
+`--reset` removes the override, restoring that worker's named profile or the
+shared default. A named profile keeps the worker instructions and has no
+shared backup. Keep `worker_profiles` in any later full plan that needs them.
+A full plan replacement also removes omitted
 overrides. Both paths protect unfinished turns, including queued tasks, holds
 and waits for capacity. A retry keeps the original attempt's profile. A worker
 that switched to its backup uses that backup as written.

@@ -212,6 +212,18 @@ class Examples:
         job.enroll("engineer", {"session": "native-1", "profiles": {"default": {"model": "example"}}})
         return job
 
+    def swap(self):
+        job = self.job("swap", DESK)
+        job.ask("reviewer", b"Which verse?", key="first")
+        job.run()
+        job.pause()
+        job.swap("reviewer", {"model": "example-new", "effort": "high"},
+                 resume=True, include_inputs=True)
+        job.resume()
+        job.ask("reviewer", b"Explain it.", key="next")
+        job.run()
+        return job
+
 
 def record(place):
     """Run every example below an empty directory. Yield (name, events and final state as text)."""
@@ -219,7 +231,7 @@ def record(place):
     desk, unread = make.desk(), make.unread()
     jobs = dict(desk=desk, unread=unread, copy=make.copy(unread, desk), flow=make.flow(), team=make.team(),
                 seat=make.seat(), notes=make.notes(), anew=make.anew(), rolling=make.rolling(),
-                stopped=make.stopped())
+                stopped=make.stopped(), swap=make.swap())
     for name, job in jobs.items():
         with Journal(job.path, job.rules) as journal:
             rows = [raw.decode() for raw, in journal.db.execute("select raw from events order by seq")]

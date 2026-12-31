@@ -120,3 +120,75 @@ prepares it as its last act under the old controller.
 `cluster-arc retire office engineer "Moved to the new desk"` gives a conversation
 up again. Its answers stay readable. The member can return with `enroll` and
 `admit`.
+
+## Replace a seat
+
+`cluster-arc swap JOB ROLE PROFILE.json` replaces one idle occupant of a
+paused job. Use it for a named worker, a lead, an agent arbiter, a persistent
+flow role or an open desk member with a retained conversation. The role name
+stays the same. The next actual task or question opens a **new conversation**,
+even for the same model. Swap itself sends nothing.
+
+For example, replace the writer of the demo team above. Stop if the receipt
+or role differs from the one you reviewed.
+
+```sh
+cluster-arc drain poem
+cluster-arc verify poem
+receipt=$(cluster-arc status poem | python3 -c 'import json,sys; print(json.load(sys.stdin)["receipt"])')
+echo '{"provider":"other","model":"illustrator","effort":"high"}' > target.json
+cluster-arc swap poem writer target.json --expect "$receipt" --resume
+cluster-arc log poem --role writer -n 1
+cluster-arc resume poem
+echo "What remains to be checked?" | cluster-arc ask poem writer --id recheck
+cluster-arc verify poem
+```
+
+Omit `--resume` for a clean start. The current job's ordinary instructions,
+reports and routing still apply. Check `cluster-arc notes JOB ROLE` first.
+Open standing notes belong to the seat and can appear in the new task even
+without history. Clear any that should end with the old occupant.
+
+Give the **complete** new profile including
+`model` and any provider, effort and options the installed adapter requires.
+Only use trusted settings. Profiles are visible in job records and may select
+an executable. Never include secrets or native session handles.
+
+* The old conversation, attempts, answers, usage and reports stay in the archive.
+  The outgoing backup, effort override and desk profile aliases do not transfer.
+  The desk gets a single `default` profile. The other seats keep their settings.
+* Drain releases the driver. It cannot resolve an issued, held, running or limited
+  turn, or a pending question. Finish or resolve these for the seat first.
+  A swap cannot take back the predecessor's unread report. The lead can still read it.
+* Inspect `status` under `replacements` until the adapter proves a new conversation.
+  `last` continues to show the actual last result. A stale receipt or another swap
+  before first use is refused. After a disconnect check `log` before proceeding.
+
+### What the replacement reads
+
+`--resume` freezes a chronological log of the immediate predecessor at the
+swap receipt. The first prompt asks the agent to resume from that historical
+evidence and marks the current assignment separately. This works across
+providers without importing a session. It does not recreate private model state.
+
+By default Arc produces a **partial** journal projection. It can include
+addressed assignments and dispatches, flow tasks, delivered lead notes, routed
+returns, sealed visible progress, interim answers, decisions and results.
+It excludes unrelated seats, internal packets, raw provider logs, tools and
+private reasoning. It marks withheld inputs and old, unsealed progress.
+Messages in a mutable viewer feed alone are insufficient.
+
+Questions, operator notes, goals and operator dispatches are private by default.
+Add `--resume --include-inputs` **only** when authorized to share those inputs
+for this conversation with the replacement provider. For a desk this is often
+necessary. Arc refuses an answer-only log, unsafe content, missing sealed
+evidence or a log with no outcome. Sensitive-text detection is a backstop,
+so review the intended disclosure first. `status` and `log` show the source,
+log digest, whether it is partial and whether sharing operator inputs was authorized.
+
+Carried or admitted conversations require a [verified adapter export](adapters.md#replacement-history).
+A long log needs a readable file. Arc stops if it cannot provide one.
+An unsent retry gets the same prompt. A continuation after confirmed intake
+gets no second copy. A hold still needs normal [recovery](recovery.md).
+If you drop an attempt before any conversation was bound, the next real
+task still gets the frozen log.

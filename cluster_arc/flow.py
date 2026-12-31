@@ -85,8 +85,7 @@ class Flow(Asks):
         """A finished flow keeps every role that still has a conversation."""
         if s["phase"] != "done":
             return {}
-        return {role: {"default": self.current(s, role)} for role in s["sessions"]
-                if self.role(s, role).get("session") != "fresh"}
+        return self.retained(s)
 
     def advanced(self, s, turn, d):
         fields(d, ("choice",))

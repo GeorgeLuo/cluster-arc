@@ -16,7 +16,7 @@ whether a report is true, which is the arbiter's job.
 from .asks import Asks
 from .checks import count, fields, name, pin
 from .records import require
-from .turns import filename, role_settings, without
+from .turns import filename, role_settings, target, without
 
 CONTROLLERS = ("arbiter", "lead")
 RESERVED = (*CONTROLLERS, "worker", "operator")     # never the name of a worker
@@ -37,8 +37,15 @@ SAMPLE = {
 }
 
 
+def _worker(plan, role):
+    shared = plan["roles"]["worker"]
+    profile = plan.get("worker_profiles", {}).get(role)
+    return without(shared, "backup") | dict(profile=profile) if profile else shared
+
+
 def check(plan):
-    fields(plan, ("kind", "roles"), ("parallel", "window", "max_turns", "ignore", "worker_efforts"))
+    fields(plan, ("kind", "roles"), ("parallel", "window", "max_turns", "ignore",
+                                    "worker_efforts", "worker_profiles"))
     fields(plan["roles"], (*CONTROLLERS, "worker"))
     for role, spec in plan["roles"].items():
         if role != "arbiter" or spec is not None:
@@ -47,10 +54,16 @@ def check(plan):
     ignored = plan.get("ignore", [])
     require(type(ignored) is list and all(type(part) is str for part in ignored),
             "Ignore is a list of file or directory names")
-    efforts, worker = plan.get("worker_efforts", {}), plan["roles"]["worker"]
+    profiles = plan.get("worker_profiles", {})
+    require(type(profiles) is dict, "Worker profiles map worker names to settings")
+    for role, profile in profiles.items():
+        require(name(role) not in RESERVED, "That name is reserved")
+        target(profile)
+    efforts = plan.get("worker_efforts", {})
     require(type(efforts) is dict, "Worker efforts map worker names to levels")
     for role, level in efforts.items():
         require(name(role) not in RESERVED, "That name is reserved")
+        worker = _worker(plan, role)
         # Validate the merged settings, including size and distinctness from the backup.
         role_settings(worker | dict(profile=worker["profile"] | dict(effort=name(level))))
     return plan
@@ -86,18 +99,29 @@ class Team(Asks):
         if role in CONTROLLERS:
             require(roles[role], "The operator holds the arbiter seat")
             return roles[role]
-        require(role in s["turns"] or role in s["sessions"], "Unknown worker")
-        return roles["worker"]
+        require(role in s["turns"] or role in s["sessions"] or role in s.get("replacements", {}),
+                "Unknown worker")
+        return _worker(s["plan"], role)
+
+    def replace(self, s, role, profile):
+        if role in CONTROLLERS:
+            return super().replace(s, role, profile)
+        plan = s["plan"]
+        profiles = plan.get("worker_profiles", {}) | {role: profile}
+        if role in plan.get("worker_efforts", {}):
+            plan = plan | dict(worker_efforts=without(plan["worker_efforts"], role))
+        return s | dict(plan=check(plan | dict(worker_profiles=profiles)))
 
     def worker_profile(self, s, role):
         """The profile of a worker's next task. The plan may name a worker before its first one.
 
-        role() keeps giving the shared settings, so another effort does not end a conversation.
+        role() omits effort overrides, so another effort does not end a conversation.
         """
         levels = s["plan"].get("worker_efforts", {})
         require(name(role) not in RESERVED and
-                (role in levels or role in s["turns"] or role in s["sessions"]), "Unknown worker")
-        spec = s["plan"]["roles"]["worker"]
+                (role in levels or role in s["turns"] or role in s["sessions"]
+                 or role in s["plan"].get("worker_profiles", {})), "Unknown worker")
+        spec = _worker(s["plan"], role)
         if role in s["switched"]:
             require(spec.get("backup"), "This worker needs its backup profile")
             return spec["backup"]
@@ -165,7 +189,7 @@ class Team(Asks):
     def members(self, s):
         if s["phase"] != "approved":
             return {}
-        return {role: {"default": self.current(s, role)} for role in s["sessions"]}
+        return self.retained(s)
 
     def current(self, s, role):
         # After a reset, don't let the last answer's override leak into the next
@@ -261,6 +285,7 @@ class Team(Asks):
     def withdraw(self, s, role):
         """A paused operator may take back a worker's result before the lead sees it."""
         turn = s["latest"].get(role)
+        require(role not in s.get("replacements", {}), "Cannot retry a previous occupant's result")
         require(s["phase"] == "work" and s["paused"] and not s["active"] and role in s["unread"],
                 "Only a paused, unread worker result can be retried")
         reports = without(s["reports"], role)
@@ -289,6 +314,7 @@ class Team(Asks):
         role, level = d["role"], d["effort"]
         self.worker_profile(s, role)
         require(role not in s["active"], "This worker has an unfinished turn")
+        require(role not in s.get("replacements", {}), "A pending replacement keeps its effort")
         require(role not in s["switched"], "This worker is using its backup")
         levels = s["plan"].get("worker_efforts", {})
         levels = without(levels, role) if level is None else levels | {role: level}
@@ -297,6 +323,8 @@ class Team(Asks):
     def reconfigure(self, s, plan):
         check(plan)
         old, new = s["plan"].get("worker_efforts", {}), plan.get("worker_efforts", {})
+        require(all(old.get(r) == new.get(r) for r in s.get("replacements", {})),
+                "A pending replacement keeps its effort")
         require(all(old.get(r) == new.get(r) for r in s["active"]),
                 "A worker with an unfinished turn keeps its effort")
         require(all(old.get(r) == new.get(r) for r in s["switched"]),

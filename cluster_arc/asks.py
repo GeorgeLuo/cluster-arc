@@ -30,7 +30,17 @@ class Asks(Rules):
 
     def current(self, s, role):
         """The profile a member last ran with. One without a turn has that of the plan."""
-        return (s["latest"].get(role) or self.role(s, role))["profile"]
+        last = s["latest"].get(role)
+        # A first intake can bind a new session before it answers, including on cancellation.
+        if last and last["ended"] > s.get("swaps", {}).get(role, 0):
+            return last["profile"]
+        return self.role(s, role)["profile"]
+
+    def retained(self, s):
+        """A replacement can take its first question even before it has a conversation."""
+        return {role: {"default": self.current(s, role)}
+                for role in s["sessions"] | s.get("replacements", {})
+                if self.role(s, role).get("session") != "fresh"}
 
     def checkpoint(self, s):
         """A digest of where the job stands and what comes next.
@@ -40,12 +50,13 @@ class Asks(Rules):
         """
         turns = {role: [turn[key] for key in ("id", "kind", "status", "attempt", "request", "session")]
                  for role, turn in s["active"].items()}
+        pending = {r: [self.role(s, r)["profile"], log] for r, log in s.get("replacements", {}).items()}
         return digest(dict(
             receipt=s["receipt"], phase=s["phase"], paused=s["paused"], due=self.due(s), turns=turns,
             sessions={role: [kept["id"], kept["position"]] for role, kept in s["sessions"].items()},
             questions={key: item["status"] for key, item in s["asks"].items()},
             notes=[key for key, note in s["notes"].items() if not note["closed"]],
-            work=s.get("snapshot"), members=self.members(s)))
+            work=s.get("snapshot"), members=self.members(s)) | (dict(replacements=pending) if pending else {}))
 
     def on_ask(self, s, d, at):
         fields(d, ("key", "role", "request", "profile"))

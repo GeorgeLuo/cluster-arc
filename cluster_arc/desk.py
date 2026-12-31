@@ -75,6 +75,10 @@ class Desk(Asks):
         return {role: seat["profiles"] for role, seat in s["roster"].items()
                 if seat["status"] == "open"}
 
+    def replace(self, s, role, profile):
+        require(role in self.members(s), "Only an open member can be replaced")
+        return self._seat(s, role, dict(profiles={"default": profile}))
+
     def on_note(self, s, d, at):
         require(d["role"] in s["active"], "This member has no unfinished question. Use ask")
         return super().on_note(s, d, at)
@@ -83,6 +87,7 @@ class Desk(Asks):
         """Add a member, let a retired one return, or change the profiles of a present one."""
         fields(d, ("role", "member"))
         role, member = name(d["role"]), d["member"]
+        require(role not in s.get("replacements", {}), "A pending replacement keeps its profiles")
         check_member(member)
         seat = s["roster"].get(role)
         if not seat or seat["status"] == "retired":
@@ -110,6 +115,7 @@ class Desk(Asks):
         pin(d["evidence"])
         seat = s["roster"].get(d["role"])
         require(seat and seat["status"] != "retired", "No such member")
+        require(d["role"] not in s.get("replacements", {}), "A replacement is awaiting its first turn")
         require(d["role"] not in s["active"], "Settle this member's question first")
         return s | dict(roster=s["roster"] | {d["role"]: seat | dict(status="retired")})
 

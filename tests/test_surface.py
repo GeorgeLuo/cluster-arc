@@ -77,6 +77,8 @@ def shown():
                 job.run()
             if sample["kind"] == "team":
                 job.effort("writer", "high")
+                job.pause()
+                job.swap("writer", {"model": "other"}, resume=True)
             job.ask(sorted(job.rules.members(job.state()))[0], b"Question?")
             for name, value in dict(status=views.status(job), verify=views.verify(job), usage=views.usage(job, True),
                                     check=job.upgrade(check=True)).items():
