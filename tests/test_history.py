@@ -93,7 +93,7 @@ class History(unittest.TestCase):
         later = {("continue", "notes"), ("release", "notes"), ("settle", "heard"), ("settle", "resolved"),
                  ("retry", "anew"), ("open", "carry"), ("open", "origin"), ("settle", "until"),
                  ("settle", "told"), ("note", "key"), ("note", "only"), ("interrupt", "key"),
-                 ("continue", "stopped"), ("upgrade", "review"), ("start", "request")}
+                 ("continue", "stopped"), ("upgrade", "review"), ("note", "wake"), ("start", "request")}
         self.assertLessEqual(later, {(event["kind"], field) for event in events for field in event["data"]})
 
     def test_a_lost_or_changed_fact_would_be_noticed(self):

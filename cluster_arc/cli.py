@@ -29,6 +29,7 @@ steer
   pause JOB               start nothing new      drain JOB    pause and wait for running turns
   resume JOB              open admission again
   note JOB ROLE           tell a role something, even while it works
+  steer JOB ROLE          the same, but a lead that waits for workers gets a turn now
   notes JOB               show notes             clear JOB NOTE REASON
   configure JOB PLAN      change future turns    upgrade JOB  accept changed code
   swap JOB ROLE PROFILE   replace an idle seat, optionally with --resume
@@ -50,7 +51,7 @@ teams and members
   retire JOB ROLE REASON  give it up             receive JOB FILE deliver an outside return
 """
 
-CHANGES = ("pause", "resume", "note", "clear", "configure", "swap", "effort", "upgrade", "settle", "retry", "drop",
+CHANGES = ("pause", "resume", "note", "steer", "clear", "configure", "swap", "effort", "upgrade", "settle", "retry", "drop",
            "interrupt", "restore", "dispatch", "approve", "enroll", "admit", "retire")
 
 
@@ -103,6 +104,8 @@ def parser():
     verb("resume", "Open admission again. A background job goes on by itself.")
     tell = verb("note", "Tell a role something. It reads the note before its current turn counts, or with "
                 "its next one. Reads the note from standard input.", "role")
+    steer = verb("steer", "Tell a role at work something, or give a lead that waits for workers a turn now to "
+                 "read it. Reads the note from standard input.", "role")
     seen = verb("notes", "Show notes and interrupts, how far they have got, and the receipts.")
     seen.add_argument("role", nargs="?")
     seen.add_argument("--id", help="only this note or interrupt")
@@ -138,7 +141,7 @@ def parser():
     stop = verb("interrupt", "Stop a running attempt. It goes on with the notes that wait for the role. "
                 "Without any, a question ends and other work is held.", "role")
     stop.add_argument("--force", action="store_true", help="kill it if it does not react")
-    for control in (tell, stop):
+    for control in (tell, steer, stop):
         control.add_argument("--turn", type=int, metavar="N",
                              help="only if the role is at this turn. status shows the number")
         control.add_argument("--id", help="your own ID. Repeating the command has no second effect")
@@ -257,6 +260,7 @@ def execute(args):
         "start": job.start, "status": lambda: None, "pause": job.pause, "drain": job.drain,
         "resume": job.resume, "restore": job.restore,
         "note": lambda: job.note(args.role, stdin(), key=args.id, turn=args.turn),
+        "steer": lambda: job.steer(args.role, stdin(), key=args.id, turn=args.turn),
         "clear": lambda: job.clear(args.note, args.reason),
         "configure": lambda: job.configure(decode(file(args.plan))),
         "swap": lambda: job.swap(args.role, decode(file(args.profile)), resume=args.resume,

@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from cluster_arc import cli
+from cluster_arc.records import digest
 from support import DESK, FLOW, TEAM, plan
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,6 +123,66 @@ class Terminal(unittest.TestCase):
         self.json("start", "team")
         self.assertEqual(self.json("wait", "team")["state"], "finished")
         self.assertIn("settle", Path("team/driver.log").read_text())
+
+    def test_the_demo_lead_can_wait_without_assigning_its_writer_twice(self):
+        self.create("team", "--goal", "goal.md")
+        self.json("run", "team", "--once")
+        waiting = self.json("run", "team", "--once")
+        self.assertEqual(waiting["active"]["writer"]["status"], "issued")
+        self.json("steer", "team", "lead", "--id", "update", stdin=b"How is it going?")
+        self.assertEqual(self.json("run", "team")["state"], "finished")
+        self.assertEqual(self.json("notes", "team", "--id", "update")["state"], "read")
+        events = [json.loads(row) for row in self.run_cli("log", "team").splitlines()]
+        self.assertEqual([e["choice"] for e in events if e["event"] == "settle" and e["role"] == "lead"],
+                         ["assign", "wait", "candidate", "assign", "candidate"])
+        self.assertTrue(self.json("verify", "team")["verified"])
+
+    def test_the_command_wakes_a_lead_in_the_background(self):
+        """The worker ends only after the lead, in another process, has received the steer."""
+        Path("agents.py").write_text(
+            "import time\n"
+            "from cluster_arc import Adapter as Base, Done\n"
+            "class Adapter(Base):\n"
+            "    def run(self, turn, say):\n"
+            "        heard, prompt = turn.work / 'heard', turn.prompt.decode()\n"
+            "        choice, text = None, 'Finished.'\n"
+            "        if turn.kind == 'work':\n"
+            "            for _ in range(3000):\n"
+            "                if heard.exists(): break\n"
+            "                time.sleep(0.01)\n"
+            "            else: raise RuntimeError('never let go')\n"
+            "        elif turn.role == 'arbiter':\n"
+            "            choice = 'approve' if 'approve' in turn.choices else 'dispatch'\n"
+            "        elif 'Finish now' in prompt:\n"
+            "            heard.write_text('yes')\n"
+            "            choice = 'wait'\n"
+            "        elif 'candidate' in turn.choices: choice = 'candidate'\n"
+            "        else: choice, text = 'assign', f'ARC TASK ann {turn.code}\\nWork.'\n"
+            "        text = f'ARC {choice.upper()} {turn.code}\\n{text}' if choice else text\n"
+            "        return Done(turn.session or 's-' + turn.id[:8], turn.profile, text)\n")
+        Path("agents.py").chmod(0o600)
+        self.create("team", "--goal", "goal.md", adapter="agents.py")
+        self.json("start", "team")
+        for _ in range(1000):
+            view = self.json("status", "team")
+            if view["active"].get("ann", {}).get("status") == "running":
+                break
+            time.sleep(0.02)
+        self.assertEqual(list(view["active"]), ["ann"])
+        self.assertIn("lead is not at turn 1", self.refused("steer", "team", "lead", "--turn", "1", stdin=b"x"))
+        self.assertIn("moved on", self.refused("steer", "team", "lead", "--expect", digest("old"), stdin=b"x"))
+        self.assertIn("cannot begin one", self.refused("steer", "team", "arbiter", stdin=b"x"))
+        self.assertEqual(self.json("status", "team")["receipt"], view["receipt"])
+        self.json("steer", "team", "lead", "--id", "now", "--expect", view["receipt"], stdin=b"Finish now.")
+        self.json("steer", "team", "lead", "--id", "now", stdin=b"Finish now.")
+        self.assertEqual(self.json("wait", "team")["state"], "finished")
+        self.json("steer", "team", "lead", "--id", "now", stdin=b"Finish now.")
+        self.assertIn("another note", self.refused("steer", "team", "lead", "--id", "now", stdin=b"Other."))
+        self.assertIn("another note", self.refused("note", "team", "lead", "--id", "now", stdin=b"Finish now."))
+        rows = [json.loads(line) for line in self.run_cli("log", "team", "--role", "lead").splitlines()]
+        self.assertEqual([row["event"] for row in rows].count("note"), 1)
+        self.assertEqual([row["choice"] for row in rows if row["event"] == "settle"], ["assign", "wait", "candidate"])
+        self.assertTrue(self.json("verify", "team")["verified"])
 
     def test_waiting_for_a_job_that_nobody_drives(self):
         self.create("flow")

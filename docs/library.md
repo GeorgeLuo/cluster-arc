@@ -22,7 +22,7 @@ A job made with an instance can only be driven from Python. Add
 `carry={"arbiter": ("office", "reviewer")}` to begin a role with a copy of a member's
 conversation.
 
-The methods match the commands: `run`, `start`, `pause`, `drain`, `resume`, `note`,
+The methods match the commands: `run`, `start`, `pause`, `drain`, `resume`, `note`, `steer`,
 `clear`, `configure`, `effort`, `swap`, `upgrade`, `decide`, `settle`, `retry`, `drop`, `interrupt`,
 `restore`, `ask`, `answer`, `enroll`, `admit`, `retire` and `receive`. The read-only
 views are in `cluster_arc.views`. `duplicate(source, target, goal, carry=…)` starts the
@@ -39,6 +39,11 @@ After draining, `Job(root, expect=receipt).swap("writer", profile, resume=True)`
 `resume=False` is the default. `include_inputs=True` separately authorizes
 private operator inputs in a requested handoff. Use `job.resume()` to reopen
 admission.
+
+For [immediate steering](teams.md#wake-a-waiting-lead), use
+`job.steer("lead", b"Check the second verse.", key="verse-check")`. Leave
+`turn` unset to reach a waiting lead. Check `views.notes(job, key="verse-check")`
+for actual intake. Use `job.note` for the ordinary passive behavior.
 
 Two exceptions matter. `Hold` means that a person or evidence is needed. `Pending` means
 that nothing is wrong and somebody else is busy, or an answer has not arrived. `answer`

@@ -22,7 +22,7 @@ import time
 from . import handoff
 from .adapters import (Adapter, Continue, Done, Limited, Refused, Running, Turn, Unsent, load_adapter,
                        outcome, package_release)
-from .checks import label, name, text
+from .checks import count, label, name, text
 from .desk import Desk, check_member
 from .flow import Flow
 from .journal import Journal
@@ -374,12 +374,26 @@ class Job(_JobFiles):
         With the number of a turn, the note is for that turn only. With a key of your
         own the command can be repeated, and the note is still written once.
         """
+        return self._tell(role, body, key, turn)
+
+    def steer(self, role, body, *, key=None, turn=None):
+        """Write a note that does not wait for others. A lead that waits for workers gets a turn now.
+
+        A role at work reads it like any note, before its current turn counts. Nobody else
+        can be steered. A pause, a held turn, a stopped round and max_turns still come first.
+        """
+        if turn is not None:
+            count(turn, 1)
+        return self._tell(role, body, key, turn, wake=True)
+
+    def _tell(self, role, body, key, turn, *, wake=False):
         text = self.objects.save(_bytes(body, 16 << 10))
         with self.change() as (journal, s):
             old = s["notes"].get(key) if key is not None else None
             if old:
-                require((old["role"], old["text"]) == (role, text)
-                        and (old["number"] if old["only"] else None) == turn,
+                target = old.get("target", old["number"] if old["only"] else None)
+                require((old["role"], old["text"], target, old.get("wake", False)) ==
+                        (role, text, turn, wake),
                         "That ID belongs to another note")
                 return s
             active = s["active"].get(role)
@@ -388,10 +402,13 @@ class Job(_JobFiles):
             ended = self.kind == "desk" or self.rules.summary(s)["finished"]
             require(active or not ended, f"{role} has no unfinished turn. Use ask")
             about = {} if key is None else dict(key=key)
+            if wake:
+                self._check_package(s, "steering")
+                about["wake"] = True
             s = self.record(journal, s, "note", role=role, text=text, **about,
                             **({} if turn is None else dict(only=True)))
             self.post(s, list(s["notes"])[-1])
-        return s
+        return self.wake(s) if wake and not self.rules.closed(s, active) else s
 
     def clear(self, note, reason):
         return self._control("clear", note=note, evidence=self._vouched(reason))
@@ -439,13 +456,18 @@ class Job(_JobFiles):
 
     def _configure(self, **data):
         with self.change() as (journal, s):
-            # Older readers cannot replay these fields. Check the package under the
-            # same lock as the change, without importing or starting any adapter.
             if "effort" in data or {"worker_efforts", "worker_profiles"} & (
                     data["plan"].keys() | s["plan"].keys()):
-                require(self.objects.load(s["release"])[0] == package_release(),
-                        "Use the job's pinned version or upgrade it before setting worker effort")
+                self._check_package(s, "setting worker effort")
             return self.record(journal, s, "configure", **data)
+
+    def _check_package(self, s, purpose):
+        """Older readers cannot replay newer fields. Call this under the same lock as the change.
+
+        It neither imports nor starts any adapter.
+        """
+        require(self.objects.load(s["release"])[0] == package_release(),
+                f"Use the job's pinned version or upgrade it before {purpose}")
 
     def upgrade(self, adapter=None, *, check=False, review=None):
         """Accept the installed code, or another adapter, for a paused job.

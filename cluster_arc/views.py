@@ -44,7 +44,7 @@ def waiting(job, s, driven):
     if s["paused"]:
         lines.append("an operator. Use resume")
     finished = rules.summary(s)["finished"]
-    ready = not s["active"] and rules.due(s) or "issued" in found
+    ready = rules.due(s) or "issued" in found
     spent = rules.closed(s | dict(paused=False), dict(kind="")) == "spent"
     if "held" in found:
         state = "held"
@@ -165,6 +165,8 @@ def log(job, last=None, *, role=None, turn=None, question=None):
             shown["effort"] = data["effort"]
         if row["kind"] == "swap":
             shown.update(_replacement(data["profile"], data["history"]))
+        if row["kind"] == "note" and data.get("wake"):
+            shown.update(steer=True)
         if role in (None, data.get("role")) and turn in (None, shown.get("turn")) and question in (
                 None, data.get("key") if row["kind"] == "ask" else about and about.get("key")):
             rows.append(dict(seq=row["seq"], at=row["utc"], event=row["kind"], **shown, receipt=receipt))
@@ -175,8 +177,17 @@ def _note(s, key):
     """Return (state, explanation) of a note."""
     note = s["notes"][key]
     turn, kept = s["active"].get(note["role"]), s["sessions"].get(note["role"])
+    if note.get("wake") and note["read"]:
+        return "read", "receipt from the conversation that received the steer"
     if note["closed"]:
         return "closed", "by " + note["closed"]["by"]
+    if note.get("wake"):
+        if note["turn"] is None:
+            return "queued", "waiting for the lead to take a turn"
+        if turn and turn["logical"] == note["turn"]:
+            if note["carried"]:
+                return "prepared", "included in a request, receipt pending"
+            return "queued", "addressed to the current turn, receipt pending"
     if turn and turn["logical"] in note["carried"]:
         return "sent", "in the current turn, which has not answered yet"
     if turn and key in late_notes(s, turn):
@@ -195,11 +206,16 @@ def notes(job, role=None, key=None):
         for name, note in s["notes"].items():
             old, entry = before["notes"].get(name), found.setdefault(name, {})
             entry.setdefault("recorded", receipt)
-            for mark, label in (("carried", "sent"), ("read", "read"), ("closed", "closed")):
+            prepared = "prepared" if note.get("wake") else "sent"
+            if note.get("wake") and kind == "start" and data["role"] == note["role"] and (
+                    note["turn"] in note["carried"] and not note["read"] and not note["closed"]):
+                entry["started"] = receipt
+            for mark, label in (("carried", prepared), ("read", "read"), ("closed", "closed")):
                 if not note[mark]:
                     entry.pop(label, None)
                 elif not old or note[mark] != old[mark]:
-                    entry[label] = receipt
+                    if label != "prepared" or name not in data.get("heard", ()):
+                        entry[label] = receipt
         if kind == "interrupt":
             turn = s["active"][data["role"]]
             stops[data["id"]] = dict(interrupt=data.get("key"), role=data["role"], at=row["utc"],
@@ -210,8 +226,8 @@ def notes(job, role=None, key=None):
     rows = [dict(note=name, role=note["role"], by=note["by"], at=note["at"], turn=note["number"],
                  **dict(zip(("state", "about"), _note(s, name))), turns=len(note["carried"]),
                  text=job.objects.read(note["text"]).decode(),
-                 receipts={mark: found[name][mark] for mark in ("recorded", "sent", "read", "closed")
-                           if mark in found[name]}) for name, note in s["notes"].items()]
+                 receipts=found[name], **({"steer": True} if note.get("wake") else {}))
+            for name, note in s["notes"].items()]
     return [row for row in (*rows, *stops.values()) if role in (None, row["role"])
             and key in (None, row.get("note", row.get("interrupt")))]
 

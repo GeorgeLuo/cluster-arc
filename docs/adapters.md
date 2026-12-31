@@ -213,6 +213,19 @@ You do not have to. A note that comes during a turn is sent as soon as the turn 
 the answer after it counts. If your agent can take input while it works, you can save that
 extra segment, and stop the agent without ending its program.
 
+A wrapper can expose [steering](teams.md#wake-a-waiting-lead) by passing
+`role`, the original bytes and a stable `key` to `Job.steer`. Pass `turn`
+only to require an active turn with that number. Use the ordinary driver
+and status and notes views. A waiting lead receives a standard request
+in its retained conversation, including the busy roster. Keep its ability
+to choose `wait` and address busy workers through the normal plan.
+
+For an active attempt, pass through inbox records exactly once by their
+IDs. Include an ID in `heard` only after verifying receipt in that conversation.
+A pipe write or transport acknowledgment alone is insufficient. When the
+client cannot take input live, let Arc handle the next segment. Preserve
+uncertain sends for inspection and hold the attempt if delivery is ambiguous.
+
 Whatever arrives for the attempt is added to `turn.inbox`, one JSON object on each line. A note
 looks like `{"id": "n3", "at": "…", "text": "Use the other file."}`. An interrupt has
 `"interrupt": true` in place of a text, and `"force": true` if the operator insists.

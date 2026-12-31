@@ -94,6 +94,7 @@ is evidence, or your word, that nothing came of it.
 
 * [Update a deployment](docs/deploying.md), go back, or move a running cluster in
 * [Replace a seat](docs/members.md#replace-a-seat) with an optional first-prompt history handoff
+* [Steer a waiting lead](docs/teams.md#wake-a-waiting-lead) while its workers continue
 * [Follow what the agents say](docs/messages.md), live or as JSON
 * [Use it from Python](docs/library.md), including the journal format
 * `cluster-arc --help` lists every command, and `cluster-arc COMMAND --help` its options

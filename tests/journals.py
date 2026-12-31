@@ -224,6 +224,13 @@ class Examples:
         job.run()
         return job
 
+    def steer(self):
+        job = self.job("steer", DESK)
+        job.ask("reviewer", b"Which line?", key="line")
+        job.steer("reviewer", b"Count from one.", key="count")
+        job.run()
+        return job
+
 
 def record(place):
     """Run every example below an empty directory. Yield (name, events and final state as text)."""
@@ -231,7 +238,7 @@ def record(place):
     desk, unread = make.desk(), make.unread()
     jobs = dict(desk=desk, unread=unread, copy=make.copy(unread, desk), flow=make.flow(), team=make.team(),
                 seat=make.seat(), notes=make.notes(), anew=make.anew(), rolling=make.rolling(),
-                stopped=make.stopped(), swap=make.swap())
+                stopped=make.stopped(), swap=make.swap(), steer=make.steer())
     for name, job in jobs.items():
         with Journal(job.path, job.rules) as journal:
             rows = [raw.decode() for raw, in journal.db.execute("select raw from events order by seq")]

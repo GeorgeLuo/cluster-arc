@@ -17,7 +17,7 @@ from .packets import (LIMIT, NOTED, REFUSED, SEGMENT, UNREADABLE, Unreadable, ch
 from .records import (Hold, Pending, canonical, directory, exclusive, holds, now, put, require,
                       syncdir)
 from .team import RESERVED
-from .turns import CORRECTIONS, RESENDS, bound_notes, code, late_notes
+from .turns import CORRECTIONS, RESENDS, bound_notes, code, late_notes, steered
 from .usage import normalize
 
 LONGEST_ANSWER = 4 << 20
@@ -99,7 +99,7 @@ class Driver:
             if turn["status"] != "limited" or job.rules.closed(s, turn):
                 continue
             moment, change, backup = int(job.clock()), dict(request=turn["request"]), False
-            if (turn["kind"] != "ask" and role not in s["switched"]
+            if (turn["kind"] != "ask" and role not in s["switched"] and not steered(s, role)
                     and job.rules.role(s, role).get("backup")):
                 backup = True
                 if turn["ran"] or turn["request"] != turn["task"]:

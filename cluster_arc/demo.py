@@ -50,6 +50,8 @@ class Demo(Adapter):
                 f"questions. You asked: {turn.prompt.decode().strip()}")
 
     def _decision(self, turn, history):
+        if "wait" in turn.choices:
+            return self._say(turn, "wait", "I will wait for the writer's report.")
         poem = turn.work / "poem.txt"
         lines = poem.read_text().splitlines() if poem.exists() else []
         if turn.role == "arbiter":

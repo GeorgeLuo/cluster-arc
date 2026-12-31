@@ -77,6 +77,11 @@ def open_notes(s, role):
     return [key for key, note in s["notes"].items() if note["role"] == role and not note["closed"]]
 
 
+def steered(s, role):
+    """Keep an explicit steer with its intended occupant through a wait or quota reset."""
+    return any(s["notes"][key].get("wake") for key in open_notes(s, role))
+
+
 def unread(s, role, session):
     """Open notes that a conversation has not received. A new one has received none."""
     return [key for key in open_notes(s, role) if session not in s["notes"][key]["read"]]
@@ -128,6 +133,10 @@ class Rules:
 
     def due(self, s):
         """The role that needs a new turn now, if any."""
+
+    def wakes(self, s, role):
+        """Whether a steer can give this role a turn of its own, if it has none now."""
+        return False
 
     def choices(self, s, turn):
         """The decisions this turn may return. Empty means plain text."""
@@ -204,9 +213,13 @@ class Rules:
 
     @staticmethod
     def carry(s, turn, keys):
-        """These notes are in a request of this turn, or reached it while it ran."""
-        notes = {key: s["notes"][key] | dict(carried=s["notes"][key]["carried"] + [turn["logical"]])
-                 for key in keys}
+        """Bind a waiting steer to exactly the turn that picks it up, even if later dropped."""
+        notes = {}
+        for key in keys:
+            note = s["notes"][key]
+            if note.get("wake") and not note["only"]:
+                note = note | dict(only=True, turn=turn["logical"], number=turn["number"])
+            notes[key] = note | dict(carried=note["carried"] + [turn["logical"]])
         return s | dict(notes=s["notes"] | notes)
 
     def take_in(self, s, turn, keys):
@@ -288,6 +301,7 @@ class Rules:
                 "Wait for running turns to settle")
         require(role not in s["active"], "This role has an unfinished turn")
         kept = s["sessions"].get(role)
+        require(not steered(s, role), "Deliver or clear the pending steer first")
         require(kept and (kept["id"], kept["position"]) == (d["session"], d["position"]),
                 "This role needs its current retained conversation")
         if d["history"] is not None:
@@ -391,6 +405,7 @@ class Rules:
             require(request != turn["request"], "A repeated request cannot have new notes")
             s, turn = self.take_in(s, turn, d["notes"])
         if d["backup"]:
+            require(not steered(s, role), "A steered turn keeps its conversation")
             backup = self.role(s, role).get("backup")
             require(backup and role not in s["switched"] and turn["kind"] != "ask",
                     "No unused backup for this turn")
@@ -511,20 +526,28 @@ class Rules:
         """Steer a role. Each of its conversations gets the note once, until it is closed.
 
         A note that comes while the role works belongs to that turn first. With only,
-        it belongs to no other.
+        it belongs to no other. With wake, it does not wait for the next turn of a role
+        that has none, but makes that turn due.
         """
-        fields(d, ("role", "text"), ("key", "only"))
+        fields(d, ("role", "text"), ("key", "only", "wake"))
         self.role(s, name(d["role"]))
         turn, key = s["active"].get(d["role"]), d.get("key")
         require(turn or not d.get("only"), "This role has no unfinished turn")
         require(key is None or not re.fullmatch("n[0-9]+", label(key)) and key not in s["notes"],
                 "That ID belongs to another note")
-        return self.write_note(s, key, d["role"], d["text"], at, only=bool(d.get("only")))
+        if "wake" in d:
+            require(d["wake"] is True, "A steer always wakes")
+            require(turn or self.wakes(s, d["role"]),
+                    f"{d['role']} has no unfinished turn, and a steer cannot begin one. Use note")
+        return self.write_note(s, key, d["role"], d["text"], at, only=bool(d.get("only")),
+                               wake=d.get("wake", False))
 
-    def write_note(self, s, key, role, body, at, *, only=False, by="operator"):
+    def write_note(self, s, key, role, body, at, *, only=False, by="operator", wake=False):
         turn = s["active"].get(role)
         note = dict(role=role, text=pin(body), at=at, by=by, turn=turn and turn["logical"],
                     number=turn and turn["number"], only=only, carried=[], read=[], closed=None)
+        if wake:   # Keep the requested target separate from the turn chosen under lock.
+            note |= dict(wake=True, target=note["number"] if only else None, only=bool(turn))
         return s | dict(notes=s["notes"] | {key or self.note_key(s): note})
 
     def on_clear(self, s, d, at):
@@ -557,6 +580,7 @@ class Rules:
         changed = [r for r in {**s["sessions"], **s["active"]} if profile(s, r) != profile(after, r)]
         require(not set(changed) & s["active"].keys(),
                 "A role with an unfinished turn keeps its profile")
+        require(not any(steered(s, role) for role in changed), "Deliver or clear the pending steer first")
         return after | dict(sessions=without(s["sessions"], *changed),
                             switched=[r for r in s["switched"] if r not in changed])
 

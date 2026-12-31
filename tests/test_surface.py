@@ -79,7 +79,9 @@ def shown():
                 job.effort("writer", "high")
                 job.pause()
                 job.swap("writer", {"model": "other"}, resume=True)
-            job.ask(sorted(job.rules.members(job.state()))[0], b"Question?")
+            role = sorted(job.rules.members(job.state()))[0]
+            job.ask(role, b"Question?")
+            job.steer(role, b"Clarification.")
             for name, value in dict(status=views.status(job), verify=views.verify(job), usage=views.usage(job, True),
                                     check=job.upgrade(check=True)).items():
                 found.setdefault(name, set()).update(value)

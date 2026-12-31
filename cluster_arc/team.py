@@ -7,7 +7,8 @@ carries it out through named workers.
 
 The lead continues when every worker has returned. It can also ask to continue as
 soon as one has. Then it gives idle workers their next task or waits on, and the
-round only ends once everybody is back.
+round only ends once everybody is back. An operator can steer a waiting lead, which
+then gets a turn at once, whatever it waits for.
 
 The arbiter seat belongs to an agent, or to the operator when the plan leaves
 it empty. The rules check order, identity and evidence. They cannot tell
@@ -138,13 +139,22 @@ class Team(Asks):
     def due(self, s):
         if s["phase"] == "work" and s["active"]:
             # A stop ends the round for everyone, so then the lead waits for all in any case.
-            early = s["until"] == "any" and s["unread"] and not s["fault"]
-            return "lead" if early and "lead" not in s["active"] else None
+            early = (s["until"] == "any" and s["unread"]) or self._steered(s)
+            return "lead" if early and not s["fault"] and "lead" not in s["active"] else None
         if s["active"] or s["phase"] == "approved":
             return None
         if s["phase"] == "work":
             return "lead"
         return "arbiter" if s["plan"]["roles"]["arbiter"] else None
+
+    def wakes(self, s, role):
+        return role == "lead" and s["phase"] == "work"
+
+    @staticmethod
+    def _steered(s):
+        """Only a steer that has yet to be attached to a turn can wake the lead."""
+        return any(note.get("wake") and note["role"] == "lead" and not note["closed"]
+                   and not note["turn"] for note in s["notes"].values())
 
     def decisions(self, s, turn):
         if turn["role"] == "arbiter":

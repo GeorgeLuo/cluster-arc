@@ -103,9 +103,41 @@ A long turn does not have to end first. Some adapters
 any adapter that can stop a turn, write the note and then use
 `cluster-arc interrupt JOB ROLE`. The role goes on at once, with what you told it.
 
+### Wake a waiting lead
+
+A plain `note` leaves the lead's wait unchanged. Use `steer` to give the lead
+a turn even with **no worker returns** and a wait for everyone. The same
+driver can run the retained lead alongside the workers. No free worker slot
+or active lead turn number is needed.
+
+```console
+$ echo "Ask the writer to check the second verse." | cluster-arc steer poem lead --id verse-check
+$ cluster-arc notes poem --id verse-check
+$ cluster-arc log poem --role lead
+```
+
+If the lead is already active the steer goes to that turn. Other roles can
+only be steered while active. Use `note` to leave direction for an idle role.
+A waiting lead can reply with `wait`, send notes to busy workers or assign
+idle ones. It still needs everyone back for a candidate or stop. Returns
+arriving while it thinks are kept for its next turn. A steer does not lift a
+pause, hold, capacity wait, stop barrier or attempt limit. An open steer
+keeps its recipient through a quota reset, even when a backup is configured.
+Resolve or clear it before replacing that seat. A foreground-only job still
+needs its driver. A background job can wake its normal driver.
+
+Use a stable `--id` to reattach and `--expect RECEIPT` to reject a stale
+first command. A steer belongs to one turn. A dropped turn or a repeated
+ID cannot trigger another wake. With `--turn N` the specified active turn
+must exist. Inspect `notes` for `steer: true` and the receipts. A steer
+is `queued` until included in a request or acknowledged through the inbox.
+`prepared` means the prompt includes it. A `started` receipt records an
+attempt, which may still fail. Only `read` records confirmed conversation
+intake. Clearing or dropping an unread steer closes it without that proof.
+
 ### Reach exactly one turn, once
 
-By the time you have typed a command, the turn you meant may be over. Both `note` and
+By the time you have typed a command, the turn you meant may be over. `note`, `steer` and
 `interrupt` take the number of the turn, which `status` shows, and an ID of your own.
 
 ```console
