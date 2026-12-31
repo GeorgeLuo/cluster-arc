@@ -7,6 +7,7 @@ cluster-arc create poem --plan plan.json --goal goal.md --adapter demo
 cluster-arc run poem
 cluster-arc messages poem -n 5
 cluster-arc messages poem --role arbiter --role lead
+cluster-arc messages poem --handoffs --role writer
 cluster-arc messages poem --json
 ```
 
@@ -15,9 +16,18 @@ cluster-arc messages poem --json
 is new. Press Ctrl-C to leave. The viewer cannot start, steer or slow down anything, so any
 number of people can watch.
 
-It shows what your adapter passed to `say` and the final answers. Prompts, hidden reasoning
-and tool output never get here. Terminal control sequences and text that looks like a
-credential are withheld as a precaution, but no filter finds every secret.
+When one agent hands something to another, the heading shows both, such as
+`poem/lead  -> writer  assignment` and `poem/writer  -> lead  reply`. That covers dispatches, tasks,
+notes from the lead to a busy worker, reports, stops and results that go to the arbiter. It means
+that the journal has the handoff, and not that the other agent has read it. `--handoffs` shows
+nothing else. `--no-handoffs` shows every answer as it was written instead. `--role` finds a role at
+either end. All filters apply before `-n` counts.
+
+**Your questions, notes and steers are not shown**, and neither are the goal, the instructions, tools
+or hidden reasoning. Only a dispatch or approval that you write in the seat of the arbiter is.
+`cluster-arc notes JOB` has your notes. A message that contains control characters or something that
+looks like a secret is withheld. No filter finds every secret, so an adapter must only pass on what
+may be seen.
 
 ## Reading the output
 
@@ -48,27 +58,44 @@ segment, turn and step. Times show 0, 3, 6 or 9 fractional digits, whichever
 is the shortest exact form. `FINAL` and `LATE` are capitalized so they stand
 out without color. `LATE` marks an arrival older than one already displayed.
 
-Headings start in the first column. Message lines are always indented by four
-spaces, so text that resembles a heading stays recognizable as text. Line
-breaks, blank lines and indentation inside a message are kept. Blank lines are
-empty, and those around the whole message are dropped.
+Headings start in the first column. Each sender keeps its color for the
+session. The palette repeats after four senders. Message bodies stay four
+spaces in, even when they contain headings of their own.
 
-On a terminal, rows wrap at its current width, up to 100 columns. A wrapped
-row lines up with the text it continues. Resizing affects later entries only.
-Words longer than a row are cut, tabs become spaces and a wrapped line keeps at
-most half a row of indentation. Headings wrap between parts, never inside a time
-or label. Color marks each stream/role pair and may repeat after four. Set
-`NO_COLOR=1` or `TERM=dumb` to turn off color and bold.
+A terminal shows Markdown the way it is meant, with headings, emphasis, lists,
+code and tables. A table that is too wide becomes a list of its rows. Long
+paths and lines of code wrap, and nothing is shortened.
 
-Pipes and files get plain text without wrapping. Each line with text is four
-spaces followed by the original line, including tabs. Append `| cat` to see
-exact line breaks or copy long commands and links from a terminal. Messages can
-contain blank lines, so select whole entries by their headings instead.
+`--plain` prints the original text, with its Markdown and without wrapping. Use
+it to copy a long command. A pipe or a file gets the same by default. Color
+follows the terminal. `--color never` turns it off, and so does the variable
+`NO_COLOR`, even with `--color always`.
 
 Use `--json` for programs. It has the fields of the [record format](#record-format) without the
 ID, optional values as null, normalized UTC time with nine fractional digits, the complete text
-and a boolean late field. It is never wrapped or colored. Neither format
-includes internal identities, file paths or raw rows.
+and a boolean late field. Only routed rows add `sender` (equal to `role`),
+`recipient` and `handoff`. JSON is never wrapped or colored.
+
+## Over SSH
+
+Ask for a remote terminal. New entries then fit the window, also after you resize it.
+
+```text
+ssh -t host 'cluster-arc messages poem --follow -n 20'
+```
+
+Without one, say how wide the output should be and whether you want color. The width includes the
+indentation and is 100 if you only ask for color.
+
+```text
+ssh host 'cluster-arc messages poem --follow -n 20 --width 120 --color always'
+```
+
+The viewer only reads. It needs neither the adapter nor the version that a job is pinned to, as long
+as it knows the events. From a checkout, run `python3 -EBS -m cluster_arc messages JOB`. If SQLite
+reports that the journal needs recovery, the job owner can run `cluster-arc status JOB` to let
+SQLite recover it. For other read-only errors, check the database path and access to the file
+and its directory.
 
 ## Ordering and repeats
 

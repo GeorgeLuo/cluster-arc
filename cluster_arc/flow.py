@@ -85,8 +85,7 @@ class Flow(Asks):
         """A finished flow keeps every role that still has a conversation."""
         if s["phase"] != "done":
             return {}
-        return {role: {"default": self.current(s, role)} for role in s["sessions"]
-                if self.role(s, role).get("session") != "fresh"}
+        return self.retained(s)
 
     def advanced(self, s, turn, d):
         fields(d, ("choice",))
@@ -99,7 +98,7 @@ class Flow(Asks):
         check(plan)
         step = s["plan"]["steps"].get(s["phase"])
         require(not step or s["phase"] in plan["steps"], "Keep the current step")
-        require(not s["active"] or plan["steps"][s["phase"]] == step,
+        require(not s["active"] or plan["steps"].get(s["phase"]) == step,
                 "The current step has an unfinished turn")
         return s
 

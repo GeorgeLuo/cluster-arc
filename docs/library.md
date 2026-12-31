@@ -22,11 +22,35 @@ A job made with an instance can only be driven from Python. Add
 `carry={"arbiter": ("office", "reviewer")}` to begin a role with a copy of a member's
 conversation.
 
-The methods match the commands: `run`, `start`, `pause`, `drain`, `resume`, `note`,
-`clear`, `configure`, `upgrade`, `decide`, `settle`, `retry`, `drop`, `interrupt`,
+The methods match the commands: `run`, `start`, `pause`, `drain`, `resume`, `note`, `steer`,
+`clear`, `configure`, `effort`, `swap`, `upgrade`, `decide`, `settle`, `retry`, `drop`, `interrupt`,
 `restore`, `ask`, `answer`, `enroll`, `admit`, `retire` and `receive`. The read-only
 views are in `cluster_arc.views`. `duplicate(source, target, goal, carry=…)` starts the
 next team.
+
+Every change returns the new state. To base one on what you have seen, open the job with
+`Job(root, expect=receipt)`. It is refused if something else has happened since.
+
+```python
+# change.py
+from cluster_arc import Job
+
+seen = Job("office").pause()
+job = Job("office", expect=seen["receipt"])
+job.swap("reviewer", {"model": "example-new"}, history=True, include_inputs=True)
+job.resume()
+key, _ = job.ask("reviewer", b"What did I ask before?")
+job.run()
+print(job.answer(key))
+```
+
+```sh
+python3 change.py
+```
+
+`steer(role, body, key=…)` [reaches a lead that waits](teams.md#steer-a-lead-that-waits), and
+`views.notes(job, key=…)` says how far it has got. Pass a `key` of your own if you may have to
+repeat the call. `effort(role, None)` goes back to the effort in the worker's profile.
 
 Two exceptions matter. `Hold` means that a person or evidence is needed. `Pending` means
 that nothing is wrong and somebody else is busy, or an answer has not arrived. `answer`
@@ -71,7 +95,7 @@ python3 read.py
 ```
 
 Every kind of job uses `open`, `ask`, `start`, `settle`, `continue`, `limit`, `release`,
-`interrupt`, `cancel`, `hold`, `retry`, `drop`, `note`, `clear`, `pause`, `resume` and
+`interrupt`, `cancel`, `hold`, `retry`, `drop`, `note`, `clear`, `pause`, `resume`, `swap` and
 `upgrade`. Flows and teams add `issue` and `configure`. A team also has `decide` and
 `restore`, and a desk has `enroll`, `admit` and `retire`. `turns.py` holds the life of a turn
 that they all share.

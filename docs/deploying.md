@@ -12,6 +12,57 @@ Install each version in a directory of its own and leave the old one in place. H
 `cluster-arc status JOB` shows the `release` that the job is pinned to. A driver with other
 code refuses to start.
 
+## Make sure that the right build runs
+
+A new job is pinned to whatever build creates it, even if that is an old copy which Python happened
+to find first. If only one reviewed build may run, let your adapter check that. The check compares
+three things, which are a clean export of the source, the installed package, and a record of the
+two that you made when you reviewed them.
+
+```python
+# select_build.py
+from pathlib import Path
+import sys
+
+from cluster_arc.records import digest, hashfile, put, scan
+
+source, runtime, record = map(Path, sys.argv[1:])
+put(record, dict(source=str(source), tree=digest(scan(source)), runtime=str(runtime)),
+    create_only=True)
+print(hashfile(record))
+```
+
+Run it as `python3 select_build.py SOURCE PACKAGE RECORD` with absolute paths. `PACKAGE` is the
+installed `cluster_arc` directory. Keep the record outside the source, and the printed SHA-256 with
+your approval. Whoever starts drivers has to get that number from the approval and never from the
+record itself. This adapter checks before it starts a driver, and again before each turn.
+
+```python
+# guarded.py
+from pathlib import Path
+
+from cluster_arc.adapters import Command, check_deployment
+
+
+def check():
+    check_deployment(Path(__file__).with_name("selection.json"), "APPROVED_SHA256")
+
+
+class Adapter(Command):
+    def start(self, command, log):
+        check()
+        super().start(command, log)
+
+    def run(self, turn, say):
+        check()
+        return super().run(turn, say)
+```
+
+A turn is held if the record, the source, the installed files or the place that Python imported them
+from is not what you approved. The source may not contain links, and executable bits count. Leave
+all three alone while jobs run. The check trusts Python itself and whoever approved the build. It
+looks at files, so it cannot tell what a process loaded before they changed.
+
 ## Move a job to new code
 
 ```console
@@ -40,6 +91,10 @@ $ new/bin/cluster-arc resume poem
 If you lost the output of `upgrade --review`, repeat it. It takes effect once. The journal
 keeps the review, and `JOB/objects` has what it stands for.
 
+Jobs of version 0.4.0 need this step before you can use `steer`, `swap` or `effort`. If such a job
+has just been told to `retry` a turn that a provider had refused, let that turn finish first. What
+0.4.0 has queued goes out without a second look at its evidence.
+
 A new adapter is an update as well. Pass its path with `--adapter`.
 
 ```sh
@@ -55,8 +110,9 @@ cluster-arc resume note
 ## Go back
 
 Going back is the same procedure with the versions exchanged. The work that the new
-version did stays. If it recorded something that the old version does not know, the old
-one refuses to read the job. Then stay with the new version, or repair it.
+version did stays. If it recorded something that the old version does not know, such as a
+steer or a swap, the old one refuses to read the job. Then stay with the new version, or
+repair it.
 
 Never restore an older copy of a job to undo an update. It would not know which turns
 were already paid for.

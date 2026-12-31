@@ -4,7 +4,6 @@ The program keeps running if its driver, terminal or SSH connection goes away.
 Its input, output and exit status stay in the attempt's folder, so a later
 driver can tell whether it still runs, how it ended, or that it never started.
 """
-import fcntl
 import os
 from pathlib import Path
 import signal
@@ -13,7 +12,7 @@ import sys
 import time
 from contextlib import suppress
 
-from .records import Hold, busy, load, put, require
+from .records import Hold, busy, claim, load, put, require
 
 SUPERVISOR = Path(__file__).resolve().with_name("_supervise.py")
 # A second fork leaves the program to init, so no parent has to wait for it.
@@ -40,7 +39,7 @@ def start(folder, argv, *, stdin=b"", cwd=None, env=None):
         (folder / name).touch(mode=0o600, exist_ok=False)
     with open(folder / "process.lock", "rb") as lock:
         # The lock passes to the program. The kernel drops it when both are gone.
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(claim(lock), "Another process holds process.lock")
         detach([sys.executable, "-IBS", str(SUPERVISOR), str(folder), str(lock.fileno())],
                pass_fds=(lock.fileno(),), stdout=subprocess.DEVNULL,
                stderr=subprocess.DEVNULL, env=env)

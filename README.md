@@ -12,8 +12,8 @@ one of them has checked and you can trace.
 * **Members that stay.** Every conversation remains available. Ask the reviewer
   a question next week, or give it a seat in the next team with all it remembers.
 * **You stay in charge.** Watch everyone in one timeline. Pause, tell a role
-  something while it works, or rerun a single failed turn without the rest of the
-  team noticing.
+  something while it works, give its seat to another model, or rerun a single
+  failed turn without the rest of the team noticing.
 * **Any model or CLI.** You supply one small adapter. The rest is plain Python
   with no dependencies, no service and no database server.
 
@@ -92,8 +92,10 @@ is evidence, or your word, that nothing came of it.
 
 ## More
 
+* [Steer a team](docs/teams.md#steer-a-running-team) at work, or a lead that waits for its workers
+* [Give a seat to another agent](docs/members.md#give-a-seat-to-another-agent), with or without the history
+* [Follow what the agents say](docs/messages.md) and to whom, live or as JSON
 * [Update a deployment](docs/deploying.md), go back, or move a running cluster in
-* [Follow what the agents say](docs/messages.md), live or as JSON
 * [Use it from Python](docs/library.md), including the journal format
 * `cluster-arc --help` lists every command, and `cluster-arc COMMAND --help` its options
 

@@ -87,6 +87,12 @@ question. The seat can be any role of a team, a persistent role of a flow, or a
 place at a new desk. Your adapter has to support
 [`fork`](adapters.md#carry-and-take-over-conversations).
 
+For a lead and its existing workers, set `"arbiter": null` in the team's roles
+and use [operator dispatch and approval](teams.md#take-the-arbiters-seat).
+Carry the lead and each worker by name. A worker that is new does not need to be
+named. Two jobs must never write to the same conversation, so if your adapter does not make
+a real copy, `retire` the member at the desk before the team runs.
+
 ## Bring a conversation along
 
 A member may already exist, in a terminal of yours or under another controller.
@@ -109,3 +115,60 @@ prepares it as its last act under the old controller.
 `cluster-arc retire office engineer "Moved to the new desk"` gives a conversation
 up again. Its answers stay readable. The member can return with `enroll` and
 `admit`.
+
+## Give a seat to another agent
+
+A seat can change hands while everything else in the job stays as it is. `swap` gives the seat of
+one role to another model, or to a fresh conversation with the same one. The role keeps its name,
+its instructions and its place in the job. The new agent starts a new conversation with its next
+turn, and remembers nothing.
+
+```sh
+echo '{"provider": "other", "model": "illustrator", "effort": "high"}' > target.json
+cluster-arc drain poem
+cluster-arc swap poem writer target.json --history --include-inputs
+cluster-arc resume poem
+echo "What remains to be checked?" | cluster-arc ask poem writer --id recheck
+```
+
+The file has the complete profile that your adapter needs, not only what changes. `status`
+shows profiles, so keep secrets out of them. The role must not have an open turn, so `drop` one
+that is not going to finish.
+
+* **You can correct the choice.** Until the new agent has answered for the first time, another
+  `swap` takes the place of the last one. If its first turn is held because the profile does not
+  work, `drop` that turn and swap again.
+* The old conversation and its answers stay on record. A report that the lead has not read yet
+  is still read.
+* A lead is told which of its workers remember nothing, so that it gives them all they need.
+* The backup, the effort and the named profiles of a desk member belong to the old agent, and
+  go with it.
+* Open notes belong to the role, so the new agent gets them. `clear` those that were meant for the
+  old one. A steer that waits has to be read or cleared first.
+
+Any role with a conversation can be swapped, except a flow role that starts fresh on every step
+anyway. Before its first turn, a role changes its profile with
+[`configure`](teams.md#change-the-plan), and a desk member with `enroll`.
+
+### What the new agent gets to read
+
+Without `--history`, it gets its next request and nothing else.
+
+With `--history`, there is a log before that request. It shows what the old agent was asked, its
+visible progress, its answers and decisions, and work that ended without an answer. The log is
+frozen at the swap and covers the agent that you replace, not the ones before it. It only has what
+was said to that agent and by it, without tools or private reasoning.
+
+**Your own inputs are private.** Questions, notes, the goal and your dispatches are left out and
+marked, unless you add `--include-inputs`. If that leaves nothing that says what the agent was
+asked, as at a desk, the swap is refused. An answer can still quote you. A message that looks like
+it has a secret in it is withheld, but do not rely on that.
+
+`status` lists new agents who have not had a turn yet under `replacements`, with the source of the
+log and whether it is `partial`. A log from the journal always counts as partial, because an
+agent sees more than the journal keeps.
+
+* A conversation that was carried or admitted began elsewhere. Its history needs an adapter that
+  can [export it](adapters.md#support-a-change-of-agents).
+* A log of more than 48 KiB is passed as a file. If the new agent cannot read it when its turn
+  goes out, the turn is held and `status` says why.

@@ -19,8 +19,8 @@ lists every event that led there. There are three ways on.
 | Command | Use it when |
 | --- | --- |
 | `settle JOB ROLE` | The turn did finish, or can go on. The adapter reads the evidence again, and the result passes every normal check. |
-| `retry JOB ROLE` | Nothing came of the turn. The same request is sent again, word for word. |
-| `drop JOB ROLE REASON` | You cannot tell, or no longer care. The job goes on from its current state. In a team, the lead learns only that this worker did not finish. |
+| `retry JOB ROLE` | Nothing came of the turn. The same request is sent again, with any note that has come since. |
+| `drop JOB ROLE REASON` | You cannot tell, or no longer care. The job goes on from its current state. In a team, the lead learns only that this worker did not finish. This also takes back a turn that has not started. |
 
 An answer can also be held because it was of no use, for example without a decision after
 two reminders. Tell the role what is missing with `cluster-arc note JOB ROLE`, then use
@@ -50,8 +50,12 @@ that there was a failed attempt, so it cannot distract them.
 
 If the provider turned the turn away, for example because it was signed out, `status` says
 so. Solve the cause, then use `retry`. A request that had already arrived in the conversation
-is not sent a second time. The role is asked to go on with it. Before anything is sent, the
-driver looks at the proof again, and holds the turn if it no longer stands.
+is not sent a second time. The role is asked to go on with it.
+
+Just before a request goes out again, the driver looks once more at the evidence that allowed it.
+If a file is missing or has changed, or the adapter now finds that the earlier attempt did work,
+the turn is held and nothing goes out. Put the file back, or `drop` the turn. Once the reason is
+gone, `retry` is enough, since the attempt that was held never began.
 
 You can also take back a worker's result that the lead has not read yet, for example
 one that only says that its tools were broken. Pause the job first, then use `retry`.
@@ -71,13 +75,15 @@ working directory back to the last recorded state. The files it replaces are kep
 
 When the adapter reports a verified limit, the turn waits for the reset. Then it
 continues in the same conversation if its request had arrived there, and is sent
-again unchanged if it had not. Without a known reset the job waits for one full
-`window` from the moment the limit was seen. A pause outlasts any reset.
+again if it had not. Without a known reset the job waits for one full `window`
+from the moment the limit was seen. A pause outlasts any reset. In a round that a
+worker has stopped, nobody waits for a limit. The lead learns who did not finish.
 
 A role with a `backup` profile does not wait. The backup takes the same turn over in
-a new conversation, is told that partial work may exist, and keeps the role from then
-on. Only a reported limit switches to the backup, never a failure of another kind. A
-question to a member is never moved, because its conversation is the point.
+a new conversation, is told that partial work may exist, gets the open notes and keeps the
+role from then on. Only a reported limit switches to the backup, never a failure of another
+kind. A question to a member is never moved, because its conversation is the point. You can
+still [give the seat to another agent](members.md#give-a-seat-to-another-agent).
 
 If the adapter can read the provider's meter, an empty one is noticed before a turn is
 started. `cluster-arc usage JOB --meters` shows the readings.

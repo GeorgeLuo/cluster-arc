@@ -14,7 +14,7 @@ import unittest
 sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
 
 import cluster_arc  # noqa: E402
-from cluster_arc import (Job, adapters, bundle, cli, journal, process, records, sqlite_copy,  # noqa: E402
+from cluster_arc import (Job, adapters, bundle, checks, cli, journal, process, records, sqlite_copy,  # noqa: E402
                          streams, usage, views)
 from cluster_arc.job import KINDS  # noqa: E402
 from support import DESK, FLOW, TEAM, Clock, Script  # noqa: E402
@@ -75,7 +75,13 @@ def shown():
             if sample["kind"] != "desk":
                 job.note("lead" if sample["kind"] == "team" else "author", b"Note.")
                 job.run()
-            job.ask(sorted(job.rules.members(job.state()))[0], b"Question?")
+            if sample["kind"] == "team":
+                job.effort("writer", "high")
+                job.pause()
+                job.swap("writer", {"model": "other"}, history=True)
+            role = sorted(job.rules.members(job.state()))[0]
+            job.ask(role, b"Question?")
+            job.steer(role, b"Clarification.")
             for name, value in dict(status=views.status(job), verify=views.verify(job), usage=views.usage(job, True),
                                     check=job.upgrade(check=True)).items():
                 found.setdefault(name, set()).update(value)
@@ -93,6 +99,8 @@ def surface():
     for name in cluster_arc.__all__:
         yield from described("cluster_arc.", name, getattr(cluster_arc, name))
     yield from described("adapters.", "Command", adapters.Command)
+    yield from described("adapters.", "check_deployment", adapters.check_deployment)
+    yield from described("checks.", "exercise", checks.exercise)
     for module in MODULES:
         owner = module.__name__.rpartition(".")[2] + "."
         for name, thing in vars(module).items():

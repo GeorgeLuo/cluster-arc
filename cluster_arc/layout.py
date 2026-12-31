@@ -7,11 +7,13 @@ import unicodedata
 
 # Headings start in the first column. Indented message lines cannot pass for one.
 INDENT = " " * 4
-_WIDEST = 100
+MIN_WIDTH = len(INDENT) + 2  # room for at least one wide character
+_FALLBACK = 100
 # Red reads as an error and blue is faint on many dark themes. Colors repeat after four.
 _HUES = "1;36", "1;33", "1;35", "1;32"
 _BOLD = "1"
-_LEAD = re.compile(r"( *)((?:[-*+\u2022]|[0-9]{1,3}[.)]) +)?")
+MARKER = r"(?:[-*+\u2022]|[0-9]{1,9}[.)]) +"
+_LEAD = re.compile(rf"( *)({MARKER})?")
 
 
 def clock(time):
@@ -34,9 +36,11 @@ def fold(line, width):
 
     Only spaces at a break are dropped. A word longer than a row is cut."""
     indent, marker = _LEAD.match(line).groups("")
-    pad = indent[:width // 2]
+    # Even on very narrow displays allow a wide character after the indent.
+    limit = min(width // 2, max(0, width - 2))
+    pad = indent[:limit]
     hang = pad + " " * len(marker)
-    if len(hang) > width // 2:
+    if len(hang) > limit:
         hang = pad
     rows = []
     start = i = len(indent)
@@ -63,66 +67,85 @@ def fold(line, width):
 
 
 def heading(parts, width=None, styled=False):
-    """Join (text, style) parts, moving whole parts to an indented row as needed."""
-    result, used = "", 0
+    """Keep each label together when possible, even if it needs its own row."""
+    if width is not None:
+        width = max(width, MIN_WIDTH)
+    rows, line, used = [], "", 0
     for text, style in parts:
         if used and width is not None and used + 2 + len(text) > width:
-            result += "\n" + INDENT
-            used = len(INDENT)
+            rows.append(line)
+            line, used = INDENT, len(INDENT)
         elif used:
-            result += "  "
+            line += "  "
             used += 2
-        used += len(text)
-        result += f"\x1b[{style}m{text}\x1b[0m" if styled and style else text
-    return result
+        # All header fields are ASCII. Close each style before a line break.
+        while text:
+            room = width - used if width is not None else len(text)
+            chunk, text = text[:room], text[room:]
+            chunk = chunk.rstrip()
+            line += f"\x1b[{style}m{chunk}\x1b[0m" if styled and style else chunk
+            used += len(chunk)
+            if text:
+                rows.append(line)
+                line, used = INDENT, len(INDENT)
+                text = text.lstrip()
+    return "\n".join([*rows, line])
 
 
-def body(text, width=None):
+def body(text, width=None, styled=False):
     """Indent every row with text. Blank lines are empty, and outer ones are dropped."""
-    rows = []
-    for line in text.split("\n"):
-        if not line.strip():
-            rows.append("")
-        elif width is None:
-            rows.append(INDENT + line)
-        else:
-            room = max(2, width - len(INDENT))
-            rows.extend(INDENT + row for row in fold(line.expandtabs(), room))
-    return "\n".join(rows).strip("\n")
+    if width is None:
+        rows = text.split("\n")
+    else:
+        from . import markdown
+        rows = markdown.render(text, max(2, width - len(INDENT)), styled)
+    return "\n".join(INDENT + row if row.strip() else "" for row in rows).strip("\n")
 
 
 def entry(msg, late, width=None, hue=None):
     """Render one self-contained message. A hue also enables bold marks."""
     final = msg.phase == "final"
-    parts = [(clock(msg.time), None), (msg.stream + "/" + msg.role, hue),
-             ("FINAL" if final else msg.phase, _BOLD if final else None)]
+    parts = [(clock(msg.time), None), (msg.stream + "/" + msg.role, hue)]
+    recipient = getattr(msg, "recipient", None)
+    if recipient:
+        parts.extend([("-> " + recipient, hue), (msg.handoff, None)])
+    if final or not recipient:
+        parts.append(("FINAL" if final else msg.phase, _BOLD if final else None))
     if late:
         parts.append(("LATE", _BOLD))
     for name in ("segment", "turn", "step"):
         value = getattr(msg, name)
         if value is not None:
             parts.append((f"{name} {value}", None))
-    return heading(parts, width, hue is not None) + "\n\n" + body(msg.text, width)
+    styled = hue is not None
+    return heading(parts, width, styled) + "\n\n" + body(msg.text, width, styled)
 
 
 class Terminal:
-    """Choose wrapping and color for one output. Anything but a terminal gets neither."""
+    """Choose dimensions at each entry, without reflowing the scrollback."""
 
-    def __init__(self, out):
+    def __init__(self, out, color="auto", width=None):
         self.out = out
+        self.color = color
+        self.width = width
         self.hues = {}
 
     def style(self, stream, role):
+        style = {}
+        tty, width = False, self.width
         try:
-            if not self.out.isatty():
-                return {}
-            # Check every time, since a foreground tail can outlive a window size.
-            columns = os.get_terminal_size(self.out.fileno()).columns
+            tty = self.out.isatty()
+            if tty and width is None:
+                # Leave a spare column for terminals that wrap eagerly.
+                columns = os.get_terminal_size(self.out.fileno()).columns
+                if columns > 0:
+                    width = max(MIN_WIDTH, columns - 1)
         except (AttributeError, OSError, ValueError):
-            return {}
-        # The spare column avoids an extra blank row on terminals that wrap eagerly.
-        width = min(columns - 1, _WIDEST) if columns > 0 else None
-        if os.environ.get("NO_COLOR") or os.environ.get("TERM", "dumb") == "dumb":
-            return dict(width=width)
-        return dict(width=width, hue=self.hues.setdefault(
-            (stream, role), _HUES[len(self.hues) % len(_HUES)]))
+            pass
+        if width is not None or tty or self.color == "always":
+            style["width"] = width or _FALLBACK
+        auto = tty and os.environ.get("TERM", "dumb") != "dumb"
+        if not os.environ.get("NO_COLOR") and (
+                self.color == "always" or self.color == "auto" and auto):
+            style["hue"] = self.hues.setdefault((stream, role), _HUES[len(self.hues) % len(_HUES)])
+        return style

@@ -11,6 +11,9 @@ from .records import Hold, directory, load, put
 
 
 class Demo(Adapter):
+    def history_path(self, role, profile, path):
+        return str(path)
+
     def run(self, turn, say):
         handle = turn.session or f"{turn.role}-{secrets.token_hex(4)}"
         path = directory(self.storage / "demo") / (handle + ".json")
@@ -47,6 +50,8 @@ class Demo(Adapter):
                 f"questions. You asked: {turn.prompt.decode().strip()}")
 
     def _decision(self, turn, history):
+        if "wait" in turn.choices:
+            return self._say(turn, "wait", "I will wait for the writer's report.")
         poem = turn.work / "poem.txt"
         lines = poem.read_text().splitlines() if poem.exists() else []
         if turn.role == "arbiter":

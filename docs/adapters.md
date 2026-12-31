@@ -52,6 +52,7 @@ conversation.
 | `id`, `role`, `kind`, `number`, `attempt` | Which turn this is. `kind` is `step`, `decision`, `work` or `ask`. |
 | `work`, `folder` | The shared working directory, and a private one for this attempt. |
 | `inbox` | A file in `folder` where [notes and interrupts](#talk-to-a-running-agent) appear while the program runs. |
+| `history` | Only in the first request to [a new agent](#support-a-change-of-agents) that has to read a file first. |
 
 | Return field | Meaning |
 | --- | --- |
@@ -80,6 +81,11 @@ from cluster_arc import Continue, Done, Limited, Running, Unsent, process
 class Adapter(cluster_arc.Adapter):
     def run(self, turn, say):
         argv = ["my-agent", "--model", turn.profile["model"]]
+        if "effort" in turn.profile:
+            level = turn.profile["effort"]
+            if level not in ("low", "high", "xhigh", "ultra"):
+                raise cluster_arc.Hold("Unsupported effort for this client")
+            argv += ["--effort", level]
         if turn.session:
             argv += ["--resume", turn.session]
         process.start(turn.folder, argv, stdin=turn.prompt, cwd=turn.work)
@@ -102,11 +108,15 @@ class Adapter(cluster_arc.Adapter):
             return Limited(limit["at"], reset=limit.get("reset"), session=session)
         if "result" in events and process.result(turn.folder) == 0:
             result = events["result"]
-            return Done(session, {"model": result["model"]}, result["text"],
+            return Done(session, self.observed(result), result["text"],
                         usage={"scope": "delta", "total": result["usage"]})
         if session and process.interrupted(turn.folder):
-            return Continue(session, {"model": events["session"]["model"]})
+            return Continue(session, self.observed(events["session"]))
         return None  # Nobody can tell, so the turn is held.
+
+    @staticmethod
+    def observed(event):
+        return {key: event[key] for key in ("model", "effort") if key in event}
 
     def interrupt(self, turn, force):
         process.interrupt(turn.folder, force=force)
@@ -116,6 +126,12 @@ class Adapter(cluster_arc.Adapter):
 must not send anything. Writing `run` so that it ends with `inspect`, as here, means that
 a crash at any point is explained by the same code. `turn.folder` is the place for
 evidence. It already contains the turn as `request.json`.
+
+Use `turn.profile` on every attempt, also when a conversation goes on. The
+[effort of a worker](teams.md#set-a-workers-effort) can change from one task to the next, and the
+names of the levels are up to you. Report the settings that really ran. If they differ from the
+request, the turn is held. If your client cannot change a setting within a conversation, raise
+`Hold` before you send, and never open a new conversation instead.
 
 | Outcome | Meaning |
 | --- | --- |
@@ -137,10 +153,58 @@ Everything but `run` is optional.
 | `fork(role, session, position, target, new_role)` | Copy a conversation for `new_role` of the job in the directory `target`. Return the session and position of the copy. |
 | `adopt(role, session)` | Confirm that nobody else writes to a conversation, and return its position. |
 | `start(command, log)` | Start the driver in the background, for example as a system service. By default it is a detached process. |
+| `check_profile`, `history_path`, `session_log` | See [Support a change of agents](#support-a-change-of-agents). |
 
 `self.root` is the job directory and `self.storage` is private space for the adapter in it.
 An adapter can consist of several files. Import the ones next to it with
 `from .helper import …`. They are pinned with it. List anything else it needs in `files`.
+
+## Try a tool before you send
+
+That a client lists a tool does not mean that it may use it. The call can be denied, or wait for
+somebody to confirm it. If a turn is worthless without a tool, try the tool first. This needs a
+client that can run a tool **without calling a model**. If yours cannot, there is no such check.
+
+`checks.exercise` makes up a new challenge for each attempt. You pass it to the client, with the
+same command, settings, directory and permissions as the turn will have, and return what the
+client says about the call. That is the `tool`, `input`, `output`, `profile`, `session`,
+`interactive` and `status`. Take all of them from the client, since your own settings prove
+nothing. In this example, the client has a mode `--tool checksum`.
+
+```python
+# probed.py
+import subprocess
+
+from cluster_arc import Inbox, checks
+from cluster_arc.adapters import Command
+from cluster_arc.records import canonical, decode, digest, put, require, sha
+
+
+class Adapter(Command):
+    probe_timeout = 10
+
+    def run(self, turn, say):
+        def call(challenge):
+            command = turn.profile["command"]
+            require(type(command) is list and command, "Expected an argument list")
+            request = dict(input=challenge, profile=turn.profile, session=turn.session)
+            result = subprocess.run([*command, "--tool", "checksum"],
+                                    input=canonical(request), cwd=turn.work, start_new_session=True,
+                                    capture_output=True, timeout=self.probe_timeout)
+            require(result.returncode == 0 and not result.stderr, "Tool check failed")
+            return decode(result.stdout)
+
+        seen = checks.exercise(turn, "checksum", call, lambda value: sha(value.encode()))
+        put(turn.folder / "probe.json", {"checksum": digest(seen)}, create_only=True)
+        require(not any(note.get("interrupt") for note in Inbox(turn).new()), "Interrupted before send")
+        return super().run(turn, say)
+```
+
+Only the expected output for this challenge, from a completed call that asked nobody, lets the turn
+go out. Otherwise it is held before anything is sent. Solve the cause and use `retry`, which tries
+the tool again. Choose a harmless call that leaves the conversation alone, and limit how long it
+may take. A check covers only what it tried. [The tests](../tests/test_tool_probe.py) have a
+client that you can run.
 
 ## Talk to a running agent
 
@@ -212,8 +276,9 @@ class Adapter(cluster_arc.Adapter):
         """Nothing to do here. run finds the request in its inbox."""
 ```
 
-* Name a note in `heard` only if the client confirmed it before the turn ended. If the reply is
-  missing or unclear, leave the note out. The agent then reads it twice, which does no harm.
+* Name a note in `heard` only if the client confirmed it before the turn ended. That you could
+  write to the client confirms nothing. If the reply is missing or unclear, leave the note out.
+  The agent then reads it twice, which does no harm.
 * That a client accepts an interrupt does not mean that the turn was interrupted. It may finish
   first. Return `Continue` only if the end of the turn says so.
 * Send everything for the native turn that you started. Then nothing can reach the next one.
@@ -249,6 +314,40 @@ SQLite, `cluster_arc.sqlite_copy.snapshots` copies closed databases together wit
 write-ahead logs, lets SQLite recover the copy, and checks that no committed page was lost.
 Copying the main file alone can silently drop the latest messages.
 
+### Check a retained position
+
+If another process can use a conversation too, compare its end with `turn.position` before you go
+on with it. A database in WAL mode may have the latest messages only in the log next to it, so read
+a private copy as above. Hold the provider's own lock meanwhile and have no connection to the
+original files open. This example has one integer position for each session.
+
+```python
+# retained.py
+from contextlib import closing
+import sqlite3
+
+from cluster_arc import checks
+from cluster_arc.records import require
+from cluster_arc.sqlite_copy import snapshots
+
+
+def position(index, scratch, session):
+    with snapshots([index], scratch) as (folder, _):
+        uri = (folder / index.name).as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute("pragma trusted_schema=off")
+            rows = db.execute("select position from threads where id = ? limit 2", (session,)).fetchall()
+    require(len(rows) == 1, "Expected one position for this session")
+    return checks.count(rows[0][0])
+```
+
+Use the result only after the `with` block has ended without an error, because its end checks that
+nothing changed during the copy. `adopt` can return this position once it knows that the old
+writer is gone. `run` compares it with `turn.position` and raises if it differs or is unknown.
+After the client has closed, `Done` reports the new one. If both files next to the database are
+gone, its content may be old without looking so. Then you need another proof of where the
+conversation ends. [The tests](../tests/test_wal_resume.py) have a complete desk that works this way.
+
 ## Hand turns to people: `--adapter files`
 
 Someone reads `JOB/turns/ID/request.json` and answers it with a return as above.
@@ -271,3 +370,43 @@ cluster-arc drain by-hand
 The job is paused here so that it ends with this answer. If no answer is going to come,
 `cluster-arc interrupt JOB ROLE` withdraws the request. The turn is then held, and you can
 drop it or send it again.
+
+## Support a change of agents
+
+After a [swap](members.md#give-a-seat-to-another-agent), the same adapter serves another agent in the
+same seat. If yours takes its settings from `turn.profile`, and starts a new conversation when
+`turn.session` is empty, there is nothing to add. If it keeps a client for each role, it has to let
+go of it when the profile changes.
+
+Three optional methods help with it.
+
+| Method | Purpose |
+| --- | --- |
+| `check_profile(role, profile)` | Raise `Hold` if a new agent could not run with this profile. This is asked before the swap, so a mistake does not cost a turn. Do not call anyone for it. |
+| `history_path(role, profile, path)` | Return the absolute path at which an agent with this profile can read the file at `path`. This is asked for a log of more than 48 KiB, at the swap and again before the request goes out. If your agents run as the same user, return `path`. Without this method, a swap with such a long history is refused. |
+| `session_log(role, session, position)` | Export a conversation that did not begin in this job, or of which you have more than the journal. |
+
+If a log is passed as a file, the first request comes with `turn.history`. It has the `path` on this
+machine, the `location` that `history_path` returned, and the `sha256`. If your agents run in a
+sandbox, make this one file readable there, and check its digest from inside before you send.
+Never open up the whole `objects` directory. Leave the prompt as it is, since it already mentions
+the file.
+
+`session_log` returns the visible messages from the first instruction to exactly that position.
+
+```json
+{
+  "session": "example",
+  "position": {"end": 3},
+  "messages": [
+    {"speaker": "user", "kind": "input", "text": "Which box is fragile?"},
+    {"speaker": "agent", "kind": "progress", "text": "Checking the labels."},
+    {"speaker": "agent", "kind": "answer", "text": "The blue one."}
+  ]
+}
+```
+
+What the operator said has the kind `input`, and only goes to the new agent with `--include-inputs`.
+`assignment`, `dispatch` and `note` are for what another agent said to this one. Leave out raw
+requests, tools and hidden reasoning. An export with something that looks like a secret is refused.
+Return `None` to have the log made from the journal, and raise `Hold` if you cannot vouch for it.

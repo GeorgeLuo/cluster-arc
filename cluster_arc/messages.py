@@ -1,6 +1,6 @@
 """What the agents said, merged by time from any number of streams.
 
-Only text that an adapter passed on as visible gets here. Reading never starts
+Only visible messages and attributed handoffs get here. Reading never starts
 or steers anything.
 """
 import argparse
@@ -17,9 +17,12 @@ import select
 import sys
 import unicodedata
 
-from . import layout
+from . import layout, packets
+from .job import _JobFiles
 from .journal import Journal
+from .records import Pending
 from .streams import JsonLines, names
+from .turns import code
 
 
 def timestamp(value):
@@ -49,18 +52,22 @@ _SENSITIVE = re.compile(
 )
 
 
+_CONTROLS, _CREDENTIAL = "[terminal control content withheld]", "[possible credential withheld]"
+WITHHELD = {_CONTROLS, _CREDENTIAL}     # what stands for a text that is not shown at all
+
+
 def visible_text(text):
     """Sanitize the single explicit text field before caching or displaying it."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("empty message")
     text = text.replace("\r\n", "\n")
     if "\x1b" in text or "\r" in text or "\x9b" in text:
-        return "[terminal control content withheld]"
+        return _CONTROLS
     clean = "".join(c if c in "\n\t" or unicodedata.category(c) not in
                     {"Cc", "Cs", "Cf", "Zl", "Zp"} else "\ufffd" for c in text)
     if _SENSITIVE.search(clean) or _SENSITIVE.search(
             "".join(c for c in clean if c != "\ufffd")):
-        return "[possible credential withheld]"
+        return _CREDENTIAL
     return clean
 
 
@@ -109,6 +116,23 @@ class Message:
         if jsonl:
             return json.dumps(self.public(late), ensure_ascii=False, separators=(",", ":"))
         return layout.entry(self, late, width, hue)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Handoff(Message):
+    """A route in the journal. Directory projections cannot assert one."""
+
+    recipient: str
+    handoff: str
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not _LABEL.fullmatch(self.recipient) or not _LABEL.fullmatch(self.handoff):
+            raise ValueError("invalid route")
+
+    def public(self, late):
+        return super().public(late) | dict(sender=self.role, recipient=self.recipient,
+                                           handoff=self.handoff)
 
 
 @dataclass
@@ -189,7 +213,13 @@ class Spool:
     def __init__(self, job, s, turn):
         self.path = job.root / "messages" / (turn["role"] + ".jsonl")
         self.count = 0
+        self.start = self.size = 0
+        self.seal = hashlib.sha256()
         self.base = dict(place(job, turn), id=turn["id"], phase="progress")
+
+    def receipt(self):
+        """Pin the visible slice this attempt produced, without trusting a later tail."""
+        return dict(start=self.start, size=self.size, sha256=self.seal.hexdigest())
 
     def __call__(self, text):
         if not isinstance(text, str) or not text.strip():
@@ -197,8 +227,13 @@ class Spool:
         self.count += 1
         row = self.base | dict(id=f"{self.base['id']}:{self.count}", step=self.count,
                                time=datetime.now(timezone.utc).isoformat(), text=visible_text(text))
+        raw = json.dumps(row, ensure_ascii=False).encode() + b"\n"
         with open(os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "ab") as out:
-            out.write(json.dumps(row, ensure_ascii=False).encode() + b"\n")
+            if not self.size:
+                self.start = out.seek(0, os.SEEK_END)
+            out.write(raw)
+        self.size += len(raw)
+        self.seal.update(raw)
 
 
 def place(job, turn):
@@ -209,32 +244,158 @@ def place(job, turn):
                 turn=turn["number"], segment=segment if _LABEL.fullmatch(segment) else None)
 
 
-class JobMessages:
-    """Everything visible in a job, progress and final answers."""
+def assignment(job, before, data, worker):
+    """The task that a lead gave a worker, from the event that settled the lead's turn.
 
-    def __init__(self, job):
+    The evidence has it on its own. Earlier versions only kept the request around it, so the
+    rest of that request is composed again. If the job has moved since, or the wording has
+    changed, the task stays unknown. Nobody gets to see a packet, or a guess at its borders.
+    """
+    kept = job.objects.load(data["evidence"]).get("tasks")
+    if kept:
+        return kept[worker]
+    task = data["tasks"][worker]
+    template, notes = packets.worker_request(job, before, worker, "\0")
+    if notes != task["notes"] or template.count("\0") != 1:
+        return None
+    prefix, suffix = template.split("\0")
+    request = job.objects.read(task["request"]).decode()
+    if suffix and request.startswith(prefix) and request.endswith(suffix):
+        body = request[len(prefix):-len(suffix)]
+        if body.strip():
+            return body
+    return None
+
+
+def routes(job, row, before, after):
+    """What a lead handed to whom, if it really went out."""
+    routed = {}
+    for worker, task in row["data"].get("tasks", {}).items():
+        # A stop while the lead was deciding can suppress the whole assignment.
+        issued = after["active"].get(worker)
+        if (issued and issued["kind"] == "work" and issued["opened"] == row["seq"]
+                and issued["task"] == task["request"]):
+            routed["assignment", worker] = assignment(job, before, row["data"], worker)
+    for worker, key in row["data"].get("told", {}).items():
+        if worker in before["active"]:  # A worker that already returned cannot hear it.
+            routed["note", worker] = job.objects.read(key).decode()
+    return routed
+
+
+def intro(report, turn, routes):
+    """What a lead says besides its plan, if every part of the plan appears on its own."""
+    reply = code(turn)
+    try:
+        tasks, notes, _ = packets.read_plan(report, reply)
+    except packets.Unreadable:
+        return report
+    if not (tasks or notes) or routes != {
+            **{("assignment", role): body for role, body in tasks.items()},
+            **{("note", role): body for role, body in notes.items()}}:
+        return report
+    return packets.commentary(report, reply)
+
+
+class _Observer(Journal):
+    """Follow new commits and write nothing, not even to repair the file after a crash."""
+
+    _mode = "ro"
+
+
+class JobMessages:
+    """The CLI opts into handoffs. Keep the original progress/final archive by default.
+
+    A desk has no intrinsic ask sender. A trusted port can recognize its own
+    assignments from (prior state, recipient, key). Unlinked asks stay private.
+    """
+
+    def __init__(self, job, *, handoffs=False, ask_sender=None):
         self.job, self.progress = job, Directory(job.root / "messages")
         self.finals, self.state = [], None
+        self.handoffs, self.ask_sender = handoffs, ask_sender
+        self.callers = {}
+
+    @classmethod
+    def open(cls, root, **options):
+        return cls(_JobFiles(root, _Observer), **options)
+
+    def _assignment(self, row, receipt, s):
+        data = row["data"]
+        role, key = data["role"], data["key"]
+        sender = self.ask_sender(self.state, role, key)
+        if sender is None:
+            return
+        parent = self.state["active"][sender]
+        item = s["asks"][key]
+        text = self.job.objects.read(item["request"]).decode()
+        where = place(self.job, parent | dict(key=key))
+        yield Handoff(receipt, row["utc"], phase="message", text=text,
+                      recipient=role, handoff="assignment", **where)
+        self.callers[key] = sender
+
+    def _plan(self, row, receipt, s, turn, report):
+        routed = routes(self.job, row, self.state, s)
+        where = place(self.job, turn)
+        said = intro(report, turn, routed)
+        if said.strip():
+            yield Message(receipt, row["utc"], phase="final", text=said, **where)
+        for (kind, worker), body in routed.items():
+            yield Handoff(f"{receipt}:{kind}:{worker}", row["utc"], **where,
+                          phase="message" if said.strip() else "final",
+                          text=body or "[assignment text unavailable]",
+                          handoff=kind, recipient=worker)
+
+    def _route(self, turn, s):
+        if turn["kind"] == "ask":
+            sender = self.callers.get(turn["key"])
+            if sender:
+                return "reply", sender
+        elif turn["kind"] == "work":
+            return ("stop" if turn["choice"] == "stop" else "reply"), "lead"
+        elif turn["kind"] == "decision":
+            if turn["choice"] == "dispatch":
+                return "dispatch", "lead"
+            if turn["choice"] in ("candidate", "stop") and s["plan"]["roles"]["arbiter"]:
+                return turn["choice"], "arbiter"
+
+    def _project(self, row, receipt, s):
+        data, phase, kind = row["data"], "final", row["kind"]
+        text = data.get("report")
+        if kind == "ask":
+            if self.handoffs and self.ask_sender and self.job.kind == "desk":
+                yield from self._assignment(row, receipt, s)
+            return
+        if kind == "settle":
+            turn = s["latest"][data["role"]]
+        elif kind == "decide":
+            turn = dict(role="operator", number=s["round"] or 1, round=s["round"])
+        elif kind == "continue":
+            # An answer that went back to its author is never a reply to another role.
+            turn, phase = s["active"][data["role"]], "progress"
+            text = self.job.objects.load(data["evidence"]).get("answer")
+            if not text:
+                return
+        else:
+            return
+        body = self.job.objects.read(text).decode()
+        where = place(self.job, turn)
+        if self.handoffs and kind == "settle":
+            if turn["kind"] == "decision" and turn["choice"] in ("assign", "wait"):
+                yield from self._plan(row, receipt, s, turn, body)
+                return
+            if route := self._route(turn, s):
+                yield Handoff(receipt, row["utc"], phase=phase, text=body,
+                              handoff=route[0], recipient=route[1], **where)
+                return
+        yield Message(receipt, row["utc"], phase=phase, text=body, **where)
 
     def __call__(self):
         snapshot = self.progress()
-        with Journal(self.job.path, self.job.rules) as journal:
+        with _Observer(self.job.path, self.job.rules) as journal:
             for row, receipt, s in journal.walk(self.state):
+                entries = list(self._project(row, receipt, s))
+                self.finals.extend(entries)
                 self.state = s
-                data, phase = row["data"], "final"
-                text = data.get("report")
-                if row["kind"] == "settle":
-                    turn = s["latest"][data["role"]]
-                elif row["kind"] == "decide":
-                    turn = dict(role="operator", number=s["round"] or 1, round=s["round"])
-                elif row["kind"] == "continue":
-                    # An answer that went back to its author. The one that counts comes later.
-                    turn, phase = s["active"][data["role"]], "progress"
-                    text = self.job.objects.load(data["evidence"]).get("answer")
-                if text:
-                    self.finals.append(Message(
-                        receipt, row["utc"], phase=phase, text=self.job.objects.read(text).decode(),
-                        **place(self.job, turn)))
         snapshot.messages.extend(self.finals)
         return snapshot
 
@@ -246,12 +407,27 @@ def options(parser):
             raise argparse.ArgumentTypeError("expected a nonnegative count")
         return n
 
+    def width(s):
+        columns = int(s)
+        if columns < layout.MIN_WIDTH:
+            raise argparse.ArgumentTypeError(f"expected at least {layout.MIN_WIDTH} columns")
+        return columns
+
     parser.add_argument("-n", "--last", type=count, metavar="N",
                         help="start with the last N messages across all streams (default: all)")
     parser.add_argument("-f", "--follow", action="store_true",
                         help="keep reading until interrupted")
     parser.add_argument("--role", action="append", metavar="ROLE",
-                        help="only show this role (repeatable)")
+                        help="only show this role, including either end of a handoff (repeatable)")
+    routes = parser.add_mutually_exclusive_group()
+    routes.add_argument("--handoffs", action="store_true", help="only show agent-to-agent messages")
+    routes.add_argument("--no-handoffs", action="store_true", help="show original progress and finals only")
+    parser.add_argument("--width", type=width, metavar="COLS",
+                        help="render at this many columns, including over a pipe")
+    colors = parser.add_mutually_exclusive_group()
+    colors.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                        help="style headings and Markdown, even over a pipe with 'always' (default: auto)")
+    colors.add_argument("--plain", action="store_true", help="unwrapped original text without styling")
     parser.add_argument("--json", action="store_true",
                         help="print one JSON object per message")
 
@@ -268,7 +444,7 @@ def display(source, args, *, out=None, err=None, wait=_attached):
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
     timeline = Timeline()
-    terminal = layout.Terminal(out)
+    terminal = layout.Terminal(out, getattr(args, "color", "auto"), getattr(args, "width", None))
     last = args.last
     previous = None
     gap = ""
@@ -276,15 +452,18 @@ def display(source, args, *, out=None, err=None, wait=_attached):
         while True:
             try:
                 snapshot = source()
-            except (OSError, ValueError, OverflowError):
+            except (OSError, ValueError, OverflowError, Pending):
                 snapshot = Snapshot(issues=Counter({"unavailable-source": 1}))
+            if getattr(args, "handoffs", False):
+                snapshot.messages = [msg for msg in snapshot.messages if isinstance(msg, Handoff)]
             if args.role:
-                snapshot.messages = [msg for msg in snapshot.messages if msg.role in args.role]
+                snapshot.messages = [msg for msg in snapshot.messages if msg.role in args.role
+                                     or getattr(msg, "recipient", None) in args.role]
             for msg, late in timeline.merge(snapshot, last):
                 if args.json:
                     print(msg.render(late, True), file=out)
                 else:
-                    style = terminal.style(msg.stream, msg.role)
+                    style = {} if getattr(args, "plain", False) else terminal.style(msg.stream, msg.role)
                     print(gap + msg.render(late, False, **style), file=out)
                     gap = "\n"
             out.flush()

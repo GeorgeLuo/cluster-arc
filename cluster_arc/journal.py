@@ -10,7 +10,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 
 from .checks import pin
-from .records import Hold, canonical, decode, now, private, require, sha, syncdir
+from .records import Hold, Pending, canonical, decode, now, private, require, sha, syncdir
 
 EMPTY = {"phase": "empty"}
 
@@ -21,9 +21,15 @@ def _intact():
     try:
         yield
     except sqlite3.DatabaseError as exc:
-        if getattr(exc, "sqlite_errorname", "").startswith(
-                ("SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_ERROR")):
+        name = getattr(exc, "sqlite_errorname", "")
+        if name.startswith(("SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_ERROR")):
             raise Hold("Damaged journal file. Restore the original") from exc
+        if name in ("SQLITE_READONLY_ROLLBACK", "SQLITE_READONLY_RECOVERY"):
+            raise Pending("SQLite needs write access to recover the journal. "
+                          "Have the job owner open it with a command such as status") from exc
+        if name.startswith("SQLITE_READONLY"):
+            raise Hold("SQLite reports a read-only journal. Check the database path "
+                       "and access to the file and its directory") from exc
         raise
 
 
@@ -38,12 +44,14 @@ def _release_after(row):
 class Journal:
     """Open an existing journal. A missing or replaced file never starts a new one."""
 
+    # Ordinary job reads permit SQLite to recover an interrupted commit.
+    # A separate observer can decline even recovery writes with mode=ro.
+    _mode = "rw"
+
     def __init__(self, path, rules, *, readonly=True):
         self.path = private(path)
         self.rules = rules
-        # Mode rw never creates a file. Readers use it too, so that SQLite can
-        # roll back a commit that a crash interrupted.
-        self.db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+        self.db = sqlite3.connect(path.as_uri() + "?mode=" + self._mode, uri=True,
                                   timeout=30, isolation_level=None)
         self.db.execute("pragma query_only=on" if readonly else "pragma synchronous=full")
         try:
@@ -77,10 +85,10 @@ class Journal:
         syncdir(path.parent)
         return state
 
-    @staticmethod
-    def first(path):
+    @classmethod
+    def first(cls, path):
         """Read the opening event, which says what kind of job this is."""
-        with Journal(path, None) as journal:
+        with cls(path, None) as journal:
             row, _ = next(journal.events(), (None, None))
         require(row and row["kind"] == "open", "Unknown journal")
         return row["data"]

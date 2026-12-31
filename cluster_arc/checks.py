@@ -1,5 +1,6 @@
 """Validators shared by every plan, event and return. Each one raises Hold."""
 import re
+import secrets
 
 from .records import canonical, require
 
@@ -46,3 +47,20 @@ def settings(value):
     require(type(value) is dict and value and len(canonical(value)) <= 16 << 10,
             "Expected runtime settings")
     return value
+
+
+def exercise(turn, tool, call, expected):
+    """Exercise a required tool once, without sending the turn.
+
+    call(challenge) returns the actual result from the noninteractive client.
+    expected(challenge) computes the correct output independently. The adapter
+    chooses a harmless call, bounds its wait and checks transport success.
+    """
+    challenge = secrets.token_hex(16)
+    wanted = dict(tool=text(tool, 256), input=challenge, output=expected(challenge),
+                  profile=turn.profile, session=turn.session, interactive=False, status="completed")
+    # Compare JSON types too. In Python, False and 0 would otherwise match.
+    proof = canonical(wanted)
+    seen = fields(call(challenge), wanted)
+    require(canonical(seen) == proof, "The client did not confirm the expected tool result")
+    return seen

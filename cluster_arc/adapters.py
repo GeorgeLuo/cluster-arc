@@ -12,8 +12,8 @@ import sys
 import types
 
 from . import process
-from .checks import fields
-from .records import Hold, canonical, digest, decode, hashfile, load, put, read, require, sha
+from .checks import fields, pin, text
+from .records import Hold, canonical, digest, decode, hashfile, load, put, read, require, scan, sha
 
 PACKAGE = Path(__file__).resolve().parent
 
@@ -35,6 +35,7 @@ class Turn:
     folder: Path            # private evidence of this attempt, with the turn as request.json
     work: Path              # shared working directory
     inbox: Path             # JSON Lines, what arrives for this attempt while it runs
+    history: dict | None = None     # a file that a new agent has to read first, if its log is long
 
 
 class Inbox:
@@ -174,6 +175,25 @@ class Adapter:
         """Confirm that nobody else writes to this conversation. Return its position."""
         raise Hold("This adapter cannot confirm that a conversation is free")
 
+    def check_profile(self, role, profile):
+        """Raise Hold if a new agent could not run with this profile. Do not call anyone for it."""
+
+    def session_log(self, role, session, position):
+        """Export the visible messages of a conversation, exactly up to this position.
+
+        Return a dict with session, position and messages in their order, each with
+        speaker, kind and text. With None, the log is made from the journal. That needs a
+        conversation that began in this job.
+        """
+
+    def history_path(self, role, profile, path):
+        """Say where an agent with this profile can read the file at path, as an absolute path.
+
+        This is asked at the swap and again before the request goes out. If agents run in a
+        sandbox, run has to make the file readable there before it sends anything.
+        """
+        raise Hold("This adapter cannot deliver a long session log")
+
     def start(self, command, log):
         """Start the job's driver in the background, independent of this terminal."""
         with open(log, "ab") as out:
@@ -183,6 +203,8 @@ class Adapter:
 def request(turn):
     """The JSON form of a turn, for programs and people."""
     data = asdict(turn)
+    if turn.history is None:
+        del data["history"]
     return data | dict(prompt=turn.prompt.decode(), choices=list(turn.choices),
                        folder=str(turn.folder), inbox=str(turn.inbox), work=str(turn.work))
 
@@ -211,6 +233,9 @@ def outcome(value, turn):
 class Files(Adapter):
     """Leave the request to an outside worker, who answers it with a return.json."""
 
+    def history_path(self, role, profile, path):
+        return str(path)    # Whoever reads the request here can read this as well.
+
     def run(self, turn, say):
         return Running()
 
@@ -235,10 +260,17 @@ class Command(Adapter):
     it can still print a return with the status continue.
     """
 
-    def run(self, turn, say):
-        argv = turn.profile.get("command")
+    def history_path(self, role, profile, path):
+        return str(path)    # The program runs as this user.
+
+    def check_profile(self, role, profile):
+        argv = profile.get("command")
         require(type(argv) is list and argv and all(type(part) is str for part in argv),
                 "The profile needs a command, given as a list")
+
+    def run(self, turn, say):
+        self.check_profile(turn.role, turn.profile)
+        argv = turn.profile["command"]
         process.start(turn.folder, argv, stdin=canonical(request(turn)) + b"\n", cwd=turn.work)
         answer = None
         for line in process.lines(turn.folder):
@@ -267,6 +299,36 @@ class Command(Adapter):
 
 def package_release():
     return {path.relative_to(PACKAGE).as_posix(): hashfile(path) for path in sorted(PACKAGE.glob("*.py"))}
+
+
+def check_deployment(selection, expected):
+    """Check a trusted selection against the source export and this Python installation.
+
+    The caller supplies the SHA-256 of the reviewed selection independently. Call again
+    at launch, including in a new process. A job's release alone could pin a fallback.
+    """
+    pin(expected)
+    require(isinstance(selection, (str, os.PathLike)) and Path(selection).is_absolute(),
+            "Use an absolute deployment selection")
+    selection = Path(selection)
+    try:
+        raw = read(selection, 16 << 10)
+        require(sha(raw) == expected, "The deployment selection changed")
+        chosen = fields(decode(raw), ("source", "tree", "runtime"))
+        require(chosen["runtime"] == str(PACKAGE), "Running a different Cluster Arc installation")
+        source = Path(text(chosen["source"], 4096))
+        files = scan(source)
+        require(digest(files) == pin(chosen["tree"]), "The selected source changed")
+        require(all("sha256" in entry for entry in files.values()), "Use a source export without links")
+        modules = {name.removeprefix("cluster_arc/"): entry["sha256"] for name, entry in files.items()
+                   if name.startswith("cluster_arc/") and name.endswith(".py")}
+        require("__init__.py" in modules and modules == package_release(),
+                "The installed package differs from the selected source")
+        require(files == scan(source) and modules == package_release() and hashfile(selection) == expected,
+                "The deployment changed during verification")
+    except OSError as exc:
+        raise Hold("Cannot read the deployment selection, source or package") from exc
+    return expected
 
 
 def load_adapter(name, root):

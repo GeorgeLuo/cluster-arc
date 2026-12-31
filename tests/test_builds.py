@@ -10,7 +10,7 @@ import unittest
 
 from cluster_arc import Job
 from cluster_arc.records import exclusive
-from support import FLOW, plan
+from support import FLOW, TEAM, plan
 
 PACKAGE = Path(__file__).resolve().parents[1] / "cluster_arc"
 
@@ -76,6 +76,21 @@ class Builds(unittest.TestCase):
         self.assertIn("moved on", self.call(self.new, "upgrade", "job", "--expect", stale, code=2)["hold"])
         self.assertIn("other code", self.call(self.new, "run", "job", code=2)["hold"])
 
+    def test_a_new_build_cannot_write_worker_settings_before_upgrade(self):
+        sample = plan(TEAM, roles__arbiter=None, worker_efforts={"writer": "high"})
+        (self.base / "plan.json").write_text(json.dumps(sample))
+        (self.base / "goal.md").write_text("Write a poem.")
+        self.call(self.old, "create", "poem", "--plan", "plan.json", "--goal", "goal.md",
+                  "--adapter", "demo")
+        before = self.call(self.old, "pause", "poem")
+        for args in (("effort", "poem", "writer", "low"), ("configure", "poem", "plan.json")):
+            self.assertIn("pinned", self.call(self.new, *args, code=2)["hold"])
+        self.assertEqual(self.call(self.old, "verify", "poem")["receipt"], before["receipt"])
+        self.call(self.new, "upgrade", "poem", "--expect", before["receipt"])
+        after = self.call(self.new, "effort", "poem", "writer", "low")
+        self.assertEqual(after["worker_efforts"], {"writer": "low"})
+        self.assertTrue(self.call(self.new, "verify", "poem")["verified"])
+
     def test_only_the_reviewed_code_is_accepted(self):
         self.call(self.old, "drain", "job")
         seen = self.call(self.new, "upgrade", "job", "--check")
@@ -129,14 +144,27 @@ class Builds(unittest.TestCase):
         self.assertIn("pinned to other code. Pause", self.call(self.new, "run", "job", code=2)["hold"])
         self.call(self.new, "upgrade", "job", "--review", seen["review"])
 
+    def test_swaps_require_an_upgrade_before_the_new_event(self):
+        cut = self.call(self.old, "drain", "job")
+        profile = self.base / "target.json"
+        profile.write_text(json.dumps({"model": "other"}))
+        swap = ("swap", "job", "author", "target.json")
+        self.assertIn("pinned", self.call(self.new, *swap, code=2)["hold"])
+        self.assertEqual(self.call(self.old, "verify", "job")["receipt"], cut["receipt"])
+        review = self.call(self.new, "upgrade", "job", "--check")
+        self.call(self.new, "upgrade", "job", "--review", review["review"])
+        pending = self.call(self.new, *swap)
+        self.assertEqual(pending["replacements"]["author"]["profile"], {"model": "other"})
+        self.assertEqual(self.call(self.new, "verify", "job")["receipt"], pending["receipt"])
+
     def test_a_build_that_sees_another_job_is_noticed_beforehand(self):
         self.call(self.old, "drain", "job")
         before = self.call(self.old, "verify", "job")
         other = self.build("other", "flow.py", "return s | dict(phase=target,",
                            "return s | dict(phase=\"done\",")
         self.assertNotEqual(self.call(other, "upgrade", "job", "--check")["checkpoint"], before["checkpoint"])
-        strict = self.build("strict", "turns.py", 'fields(d, ("role", "id"))\n        turn = self.active(s, d, "issued")',
-                            'fields(d, ("role", "id", "more"))\n        turn = self.active(s, d, "issued")')
+        start = "def on_start(self, s, d, at):"
+        strict = self.build("strict", "turns.py", start, start + '\n        fields(d, ("role", "id", "more"))')
         self.assertIn("Unexpected or missing", self.call(strict, "upgrade", "job", "--check", code=2)["hold"])
         self.assertEqual(Job(self.base / "job").state()["receipt"], before["receipt"])
 

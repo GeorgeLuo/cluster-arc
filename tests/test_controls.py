@@ -67,7 +67,7 @@ class Notes(Controls):
         job.run()
         self.assertEqual([(turn.number, turn.attempt) for turn in self.agents.of("author")
                           if b"Only the first." in turn.prompt], [(1, 2)])
-        self.assertEqual((self.shown("one")["state"], self.shown("one")["about"]), ("closed", "by author"))
+        self.assertEqual((self.shown("one")["state"], self.shown("one")["about"]), ("read", "in turn 1, which it was for"))
         self.assertEqual(len(job.state()["notes"]), 1)
 
     def test_a_note_to_a_turn_that_is_given_up_ends_with_it(self):
@@ -96,7 +96,7 @@ class Notes(Controls):
                          [["recorded"], ["recorded", "sent"], ["read", "recorded", "sent"]])
         kinds = {row["receipt"]: row["event"] for row in views.log(job)}
         self.assertEqual({mark: kinds[receipt] for mark, receipt in seen[-1]["receipts"].items()},
-                         {"recorded": "note", "sent": "continue", "read": "settle"})
+                         {"recorded": "note", "sent": "start", "read": "settle"})
 
     def test_a_lost_acknowledgement_is_not_taken_for_a_yes(self):
         """The adapter passed the note on, but the agent never confirmed it. So it is read again."""
@@ -283,8 +283,8 @@ class Questions(Controls):
                 then=lambda turn: Continue("r", turn.profile, heard=["date"]))
         s = job.run()
         self.assertEqual([item["status"] for item in s["asks"].values()], ["interrupted", "answered"])
-        self.assertEqual((self.shown("date")["state"], self.shown("stop")["state"]), ("closed", "interrupted"))
-        self.assertIn("read", self.shown("date")["receipts"])
+        self.assertEqual((self.shown("date")["state"], self.shown("stop")["state"]), ("read", "interrupted"))
+        self.assertEqual(sorted(self.shown("date")["receipts"]), ["closed", "read", "recorded"])
         self.assertNotIn(b"Mind the date.", self.agents.calls[1].prompt)
 
     def test_a_note_that_waits_is_a_reason_to_go_on(self):
@@ -477,6 +477,230 @@ class Refusals(Controls):
         (self.agents.calls[0].folder / "log").write_text("something else")
         with self.assertRaisesRegex(Hold, "evidence of an attempt changed"):
             views.verify(job)
+
+
+class RefusedQuestion(Controls):
+    """The second of three questions is refused. What was sealed then decides whether it goes on."""
+
+    def ask(self, arrived, name="job", evidence=None):
+        def refuse(turn):
+            (turn.folder / "log").write_text("401")
+            return self.refusal(turn, arrived)
+
+        job = self.start(DESK, {("reviewer", 1): done(text="From reviewer.", position={"end": 10}),
+                                ("reviewer", 2, 1): refuse}, name=name)
+        if evidence:
+            self.agents.evidence[("reviewer", 2, 1)] = evidence
+        for key in ("one", "two", "three"):
+            job.ask("reviewer", f"Question {key}?".encode(), key=key)
+        job.run()
+        self.assertTrue(views.verify(job)["verified"])
+        self.assertEqual(self.where(job), ("held", ["answered", "open", "queued"], 2))
+        self.log = self.agents.calls[1].folder / "log"
+        return job
+
+    @staticmethod
+    def refusal(turn, arrived=True):
+        return Refused("signed out", {"code": 401}, session=turn.session if arrived else None,
+                       position={"end": 20} if arrived else None)
+
+    def where(self, job):
+        s = job.state()
+        return s["active"]["reviewer"]["status"], [q["status"] for q in s["asks"].values()], len(self.agents.calls)
+
+    def spoil(self, how):
+        self.log.unlink()
+        if how == "changed":
+            self.log.write_text("200")
+
+    def finish(self, job):
+        job.run()
+        self.assertEqual([job.answer(key) for key in ("one", "two", "three")], ["From reviewer."] * 3)
+        first, second, again, third = self.agents.calls
+        self.assertEqual({turn.session for turn in (second, again, third)}, {f"reviewer-{first.id[:8]}"})
+        self.assertEqual([(turn.number, turn.attempt) for turn in self.agents.calls], [(1, 1), (2, 1), (2, 2), (3, 1)])
+        self.assertEqual((again.code, third.prompt), (second.code, b"Question three?"))
+        self.assertTrue(views.verify(job)["verified"])
+        return second, again
+
+    def test_a_broken_seal_stops_the_retry_and_its_preview(self):
+        for arrived in (False, True):
+            for how in ("changed", "deleted"):
+                for shown in (None, lambda turn, arrived=arrived: self.refusal(turn, arrived)):
+                    with self.subTest(arrived=arrived, how=how, shown=bool(shown)):
+                        job = self.ask(arrived, f"{arrived}-{how}-{bool(shown)}", shown)
+                        self.assertEqual(job.retry("reviewer", check=True)["evidence"], "refused")
+                        self.spoil(how)
+                        before, objects = job.state(), set((job.root / "objects").iterdir())
+                        for current in (job, self.reopen(job)):
+                            for check in (True, False):
+                                with self.assertRaisesRegex(Hold, "evidence of attempt 1 has changed"):
+                                    current.retry("reviewer", check=check)
+                            with self.assertRaisesRegex(Hold, "evidence of an attempt changed"):
+                                views.verify(current)
+                            current.run()
+                        self.assertEqual(job.state(), before)
+                        self.assertEqual(objects, set((job.root / "objects").iterdir()))
+                        self.assertEqual(self.where(job), ("held", ["answered", "open", "queued"], 2))
+                        self.log.unlink(missing_ok=True)
+                        self.log.write_text("401")
+                        job.retry("reviewer")
+                        self.finish(job)
+
+    def test_a_seal_that_breaks_after_the_first_check_still_stops_the_retry(self):
+        """The commit compares the very files that it would seal again."""
+        for arrived in (False, True):
+            with self.subTest(arrived=arrived):
+                job = self.ask(arrived, str(arrived))
+                before, evidence = job.state(), job.evidence
+
+                def change_at_commit(*args, **kwargs):
+                    self.spoil("changed")
+                    return evidence(*args, **kwargs)
+
+                job.evidence = change_at_commit
+                with self.assertRaisesRegex(Hold, "has changed"):
+                    job.retry("reviewer")
+                self.assertEqual((job.state(), len(self.agents.calls)), (before, 2))
+
+    def test_verify_keeps_the_initial_seal_even_with_an_old_retry(self):
+        """An older writer could have recorded a second scan after the log changed."""
+        job = self.ask(False)
+        self.spoil("changed")
+        with job.change() as (journal, s):
+            turn = s["active"]["reviewer"]
+            later = job.evidence(turn, proof={"code": 401})
+            job.record(journal, s, "retry", role="reviewer", id=turn["id"],
+                       evidence=later, proven=True, discard=None)
+        with self.assertRaisesRegex(Hold, "evidence of an attempt changed"):
+            views.verify(self.reopen(job))
+
+    def test_a_dropped_question_makes_room_for_the_next(self):
+        job = self.ask(True)
+        self.spoil("changed")
+        job.drop("reviewer", "Its log was edited")
+        job.run()
+        self.assertEqual([q["status"] for q in job.state()["asks"].values()], ["answered", "dropped", "answered"])
+        self.assertEqual(self.agents.calls[2].prompt, b"Question three?")
+
+    def test_the_refusal_is_looked_at_again_before_the_conversation_goes_on(self):
+        late = done(text="It had worked after all.")
+        for how, reason in (("changed", "has changed"), ("deleted", "has changed"),
+                            (late, "was not over or not empty"), (Running(), "was not over or not empty")):
+            for again in (False, True):
+                with self.subTest(how=str(how), reopened=again):
+                    job = self.ask(True, f"job-{len(list(self.base.iterdir()))}", self.refusal)
+                    job.retry("reviewer")
+                    if isinstance(how, str):
+                        self.spoil(how)
+                    else:
+                        self.agents.evidence[("reviewer", 2, 1)] = how
+                    job = self.reopen(job) if again else job
+                    for _ in range(2):
+                        job.run()
+                        self.assertEqual(self.where(job), ("held", ["answered", "open", "queued"], 2))
+                    self.assertIn(reason, views.status(job)["waiting_for"][0])
+                    if isinstance(how, str):
+                        with self.assertRaisesRegex(Hold, "evidence of an attempt changed"):
+                            views.verify(job)
+                    else:
+                        self.assertTrue(views.verify(job)["verified"])
+
+    def test_a_retry_of_the_unstarted_follow_up_cannot_hide_a_late_answer(self):
+        job = self.ask(True, evidence=self.refusal)
+        job.retry("reviewer")
+        self.agents.evidence[("reviewer", 2, 1)] = done(text="Already complete.")
+        job.run()
+        job = self.reopen(job)
+        self.agents.evidence[("reviewer", 2, 2)] = Unsent({"started": False})
+        before = job.state()
+        for check in (True, False):
+            with self.assertRaisesRegex(Hold, "not over or not empty"):
+                job.retry("reviewer", check=check, confirmed="The follow-up never ran")
+        self.assertEqual(job.state(), before)
+        self.assertEqual(self.where(job), ("held", ["answered", "open", "queued"], 2))
+
+    def test_a_resolved_pre_send_hold_still_checks_the_original_at_launch(self):
+        job = self.ask(True, evidence=self.refusal)
+        job.retry("reviewer")
+        key = ("reviewer", 2, 1)
+        self.agents.evidence[key] = Running()
+        job.run()
+        self.agents.evidence[key] = self.refusal
+        self.agents.evidence[("reviewer", 2, 2)] = Unsent({"started": False})
+        job.retry("reviewer")
+        self.agents.evidence[key] = done(text="Already complete.")
+        self.reopen(job).run()
+        self.assertEqual(self.where(job), ("held", ["answered", "open", "queued"], 2))
+        self.assertIn("not over or not empty", views.status(job)["waiting_for"][0])
+
+    def test_an_inspection_cannot_invalidate_its_own_evidence(self):
+        job = self.ask(True)
+        job.retry("reviewer")
+
+        def inspect(turn):
+            self.spoil("changed")
+            return self.refusal(turn)
+
+        self.agents.evidence[("reviewer", 2, 1)] = inspect
+        job.run()
+        self.assertEqual(self.where(job), ("held", ["answered", "open", "queued"], 2))
+
+    def test_disputed_delivery_neither_resends_nor_continues(self):
+        job = self.ask(True)
+        key = ("reviewer", 2, 1)
+        self.agents.evidence[key] = Unsent({"empty": True})
+        with self.assertRaisesRegex(Hold, "already placed"):
+            job.retry("reviewer")
+        self.agents.evidence[key] = self.refusal
+        job.retry("reviewer")
+        self.agents.evidence[key] = Refused("signed out", {"code": 401})
+        job.run()
+        self.assertEqual(self.where(job), ("held", ["answered", "open", "queued"], 2))
+        self.assertIn("conflicting evidence", views.status(job)["waiting_for"][0])
+
+        other = self.ask(False, "resend")
+        other.retry("reviewer")
+        self.agents.evidence[key] = self.refusal
+        self.reopen(other).run()
+        self.assertEqual(self.where(other), ("held", ["answered", "open", "queued"], 2))
+        self.assertIn("conflicting evidence", views.status(other)["waiting_for"][0])
+
+    def test_a_late_answer_before_retry_can_still_be_settled(self):
+        job = self.ask(True)
+        self.agents.evidence[("reviewer", 2, 1)] = done(text="Already complete.")
+        with self.assertRaisesRegex(Hold, "Use settle"):
+            job.retry("reviewer", confirmed="The refusal was resolved")
+        job.settle("reviewer")
+        job.run()
+        self.assertEqual(job.answer("two"), "Already complete.")
+        self.assertEqual([t.number for t in self.agents.calls], [1, 2, 3])
+        self.assertTrue(views.verify(job)["verified"])
+
+    def test_a_refusal_that_stands_goes_on_exactly_once(self):
+        for name, evidence in (("silent", None), ("same", self.refusal), ("lost", OSError("no log"))):
+            for again in (False, True):
+                with self.subTest(evidence=name, reopened=again):
+                    job = self.ask(True, f"{name}-{again}", evidence)
+                    job.retry("reviewer")
+                    second, went_on = self.finish(self.reopen(job) if again else job)
+                    self.assertEqual((second.position, went_on.position), ({"end": 10}, {"end": 20}))
+                    self.assertIn(b"refused before it began", went_on.prompt)
+                    self.assertNotIn(b"Question two?", went_on.prompt)
+                    seen = [turn for turn in self.agents.inspected if turn.id == second.id]
+                    self.assertEqual(seen, [second, second], "inspect the original attempt at retry and launch")
+
+    def test_the_first_question_is_looked_at_as_it_was(self):
+        """The refused attempt opened the conversation, so it did not have one yet."""
+        job = self.start(DESK, {("reviewer", 1, 1): Refused("signed out", {"code": 401}, "r", {"end": 1})})
+        job.ask("reviewer", b"Question one?", key="one")
+        job.run()
+        job.retry("reviewer")
+        job.run()
+        first, second = self.agents.calls
+        self.assertEqual((second.session, second.position), ("r", {"end": 1}))
+        self.assertEqual(self.agents.inspected[-1], first)
+        self.assertEqual(job.answer("one"), "From reviewer.")
 
 
 class Races(Controls):

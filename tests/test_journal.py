@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from cluster_arc import Hold, Job
-from cluster_arc.journal import Journal
+from cluster_arc.journal import Journal, _intact
 from cluster_arc.records import canonical, digest, private, sha
 from support import DESK, FLOW, TEAM, JobTest, done
 
@@ -68,6 +68,14 @@ class Chain(unittest.TestCase):
         self.assertEqual([p.name for p in self.root.iterdir()], ["journal"])
         self.path.chmod(0o640)
         self.assertRaises(Hold, self.replay)
+
+    def test_ordinary_read_only_access_does_not_suggest_crash_recovery(self):
+        with Journal(self.path, Counter()) as reader, self.assertRaisesRegex(Hold, "read-only") as error:
+            with _intact():
+                reader.db.execute("delete from events")
+        self.assertEqual(error.exception.__cause__.sqlite_errorname, "SQLITE_READONLY")
+        self.assertNotIn("status", str(error.exception))
+        self.assertEqual(self.replay(), self.first)
 
     def test_any_changed_byte_or_missing_event_stops_the_replay(self):
         self.add()

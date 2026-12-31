@@ -5,6 +5,6 @@ from .duplicate import duplicate
 from .job import Job
 from .records import Hold, Interrupted, Pending
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = ["Adapter", "Continue", "Done", "Hold", "Inbox", "Interrupted", "Job", "Limited", "Pending",
            "Refused", "Running", "Turn", "Unsent", "duplicate"]

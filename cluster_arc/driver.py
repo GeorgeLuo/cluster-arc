@@ -3,15 +3,17 @@
 One process drives a job at a time. It holds driver.lock, while operators need
 only the short control.lock, so a pause never waits for a model.
 """
+from copy import deepcopy
 from datetime import datetime
 import fcntl
 import threading
 import traceback
 
+from . import history
 from .adapters import Continue, Done, Limited, Refused, Running, Unsent, request, returned
 from .messages import Spool
 from .packets import (LIMIT, NOTED, REFUSED, SEGMENT, UNREADABLE, Unreadable, check_plan, compose,
-                      follow_up, read_decision, read_plan, takeover, worker_request)
+                      follow_up, read_decision, read_plan, takeover, with_notes, worker_request)
 from .records import (Hold, Pending, canonical, directory, exclusive, holds, now, put, require,
                       syncdir)
 from .team import RESERVED
@@ -96,6 +98,10 @@ class Driver:
         for role, turn in list(s["active"].items()):
             if turn["status"] != "limited" or job.rules.closed(s, turn):
                 continue
+            if turn["kind"] == "work" and s["fault"]:
+                # The round is over for everyone. Neither a reset nor a backup is worth waiting for.
+                s = job.give_up(journal, s, turn, job.objects.save(dict(round="stopped by a worker")))
+                continue
             moment, change, backup = int(job.clock()), dict(request=turn["request"]), False
             if (turn["kind"] != "ask" and role not in s["switched"]
                     and job.rules.role(s, role).get("backup")):
@@ -154,42 +160,63 @@ class Driver:
             s = job.state()
             turn = s["active"].get(role)
             limit = turn and self._empty_meter(turn["profile"])
-            doubt = turn and job.doubt(s, turn)
+            trouble = turn and self._trouble(s, turn)
             with job.change() as (journal, s):
                 turn = s["active"].get(role)
                 if not turn or turn["id"] != key or job.rules.closed(s, turn):
                     return
-                if doubt:
+                if trouble:
                     job.record(journal, s, "hold", role=role, id=key,
-                               evidence=job.evidence(turn, error=_describe(Hold(doubt))))
+                               evidence=job.evidence(turn, error=_describe(trouble)))
                     return
                 if limit:
                     job.record(journal, s, "limit", role=role, id=key, **self._limited(turn, limit))
                     return
+                start = dict(role=role, id=key, **self._changed(s, turn))
+                turn = job.rules.on_start(s, start, now())["active"][role]
                 view = job.view(s, turn)
                 # As long as the folder has this name, the adapter was not called.
                 ready = directory(job.root / "turns" / ("." + key))
                 put(ready / "request.json", request(view))
                 # Written before the effect. From here on only evidence can say
                 # whether the attempt reached anyone.
-                s = job.record(journal, s, "start", role=role, id=key)
+                s = job.record(journal, s, "start", **start)
                 ready.rename(view.folder)
                 syncdir(view.folder.parent)
+            spool = Spool(job, s, turn)
             try:
-                outcome = job.adapter.run(view, Spool(job, s, turn))
+                outcome = job.adapter.run(view, spool)
             except Exception as exc:
                 outcome = exc
             if not isinstance(outcome, Running):
-                self.absorb(role, key, outcome)
+                self.absorb(role, key, outcome, progress=spool.receipt())
         except Exception as exc:
             self.failure = exc
         finally:
             self.settled.set()
 
+    def _trouble(self, s, turn):
+        """Look again at what this attempt rests on. Return the reason why it must not go out."""
+        try:
+            doubt = self.job.doubt(s, turn)
+            require(not doubt, doubt)
+            history.check(self.job, s, turn)
+        except Exception as exc:
+            return exc
+        return None
+
+    def _changed(self, s, turn):
+        """What is new in a request that goes out now: the history of a seat, and late notes."""
+        text, notes = history.first_request(self.job, s, turn), late_notes(s, turn)
+        if text is None and not notes:
+            return {}
+        text = text or self.job.objects.read(turn["request"]).decode()
+        return self._with(notes, with_notes(self.job, s, text, notes))
+
     def _empty_meter(self, profile):
         """Read the meter without letting it get in the way. Unknown usage blocks nothing."""
         try:
-            rows = [row for row in self.job.adapter.meter(profile) or () if row["remaining"] <= 0]
+            rows = [row for row in self.job.adapter.meter(deepcopy(profile)) or () if row["remaining"] <= 0]
             if rows:
                 started = [row["started"] for row in rows if row.get("started") is not None]
                 resets = [row["reset"] for row in rows if row.get("reset") is not None]
@@ -201,7 +228,7 @@ class Driver:
 
     # Results
 
-    def absorb(self, role, key, outcome, *, strict=False):
+    def absorb(self, role, key, outcome, *, strict=False, progress=None):
         """Record what became of an attempt. Anything unexplained holds the turn.
 
         With strict, an operator is asking and an unusable outcome is an error.
@@ -214,7 +241,7 @@ class Driver:
             try:
                 if isinstance(outcome, Exception):
                     raise outcome
-                kind, data = self._event(s, turn, outcome, strict)
+                kind, data = self._event(s, turn, outcome, strict, progress)
                 before, s = s, job.record(journal, s, kind, role=role, id=key, **data)
                 for note in s["notes"].keys() - before["notes"].keys():
                     job.post(s, note)
@@ -260,13 +287,13 @@ class Driver:
         notes = [key for key in late_notes(s, turn) if key not in heard]
         return self._with(notes, follow_up(self.job, s, turn, lead, notes))
 
-    def _event(self, s, turn, outcome, strict):
+    def _event(self, s, turn, outcome, strict, progress=None):
         """Turn an adapter's outcome into the one event it justifies."""
         if isinstance(outcome, Limited):
             started = int(datetime.fromisoformat(turn["started"]).timestamp())
             require(started <= outcome.detected <= int(self.job.clock()) + 1,
                     "The usage limit was not observed during this attempt")
-            return "limit", self._limited(turn, outcome) | self._heard(s, turn, outcome)
+            return "limit", self._limited(turn, outcome, progress) | self._heard(s, turn, outcome)
         if isinstance(outcome, (Unsent, Refused)):
             return self._empty(s, turn, outcome, strict)
         require(isinstance(outcome, (Continue, Done)), "Nothing explains how this attempt ended")
@@ -274,7 +301,7 @@ class Driver:
         waiting = [key for key in late_notes(s, turn) if key not in heard.get("heard", ())]
         if isinstance(outcome, Continue):
             shared = self._answered(turn, outcome) | heard | dict(
-                evidence=self.job.evidence(turn, proof=outcome.proof))
+                evidence=self.job.evidence(turn, proof=outcome.proof, progress=progress))
             stopped = dict(stopped=True) if turn.get("interrupted") else {}
             if stopped and not waiting and not strict:
                 # Nobody asked for more, so a question ends here and the next one can begin.
@@ -284,19 +311,24 @@ class Driver:
                 unreadable=False, **self._go_on(s, turn, SEGMENT, **heard))
         require(type(outcome.text) is str and outcome.text.strip()
                 and len(outcome.text.encode()) <= LONGEST_ANSWER, "There is no usable final answer")
-        shared = self._answered(turn, outcome) | heard
-        shared["evidence"] = self.job.evidence(turn, proof=outcome.proof,
-                                               answer=self.job.objects.save(outcome.text))
+        shared, about = self._answered(turn, outcome) | heard, dict(
+            proof=outcome.proof, progress=progress, answer=self.job.objects.save(outcome.text))
+
+        def goes_back(lead, unreadable):
+            return "continue", shared | dict(evidence=self.job.evidence(turn, **about), unreadable=unreadable,
+                                             **self._go_on(s, turn, lead, **heard))
+
         if waiting:
             # No result counts before the role has read what the operator told it meanwhile.
-            return "continue", shared | dict(unreadable=False, **self._go_on(s, turn, NOTED, **heard))
+            return goes_back(NOTED, False)
         try:
             choice, body, plan = self._decision(s, turn, outcome)
         except Unreadable as exc:
             require(turn["corrections"] < CORRECTIONS, f"The answer is unreadable: {exc}")
-            return "continue", shared | dict(
-                unreadable=True, **self._go_on(s, turn, UNREADABLE.format(exc), **heard))
-        data = shared | dict(report=self.job.objects.save(body))
+            return goes_back(UNREADABLE.format(exc), True)
+        if plan.get("tasks"):
+            about["tasks"] = plan["tasks"]  # The requests also hold what the packets add.
+        data = shared | dict(evidence=self.job.evidence(turn, **about), report=self.job.objects.save(body))
         resolved = {note: self.job.objects.save(str(why)) for note, why in (outcome.resolved or {}).items()}
         # A note to one turn or question ends with it.
         resolved |= dict.fromkeys(bound_notes(s, turn), data["report"])
@@ -322,8 +354,9 @@ class Driver:
             if outcome.session:
                 return "continue", dict(
                     session=self.job.objects.save(outcome.session), profile=turn["profile"], usage=None,
-                    position=self._position(outcome), unreadable=False,
-                    evidence=self.job.evidence(turn, proof=outcome.proof), **self._go_on(s, turn, REFUSED))
+                    position=self._position(outcome), unreadable=False, refused=True,
+                    evidence=self.job.evidence(turn, retry=outcome, proof=outcome.proof),
+                    **self._go_on(s, turn, REFUSED))
         require(strict or not turn.get("interrupted"), "It was interrupted before it began")
         require(strict or turn["unsent"] < RESENDS, "This attempt never ran, like the ones before it")
         return "retry", self.job.unsent(turn, outcome)
@@ -354,11 +387,11 @@ class Driver:
             self.job.notify(dict(event="unusable usage report"))
             return None
 
-    def _limited(self, turn, outcome):
+    def _limited(self, turn, outcome, progress=None):
         session = outcome.session and self.job.objects.save(outcome.session)
         return dict(detected=outcome.detected, started=outcome.started, reset=outcome.reset,
                     session=session, position=self._position(outcome), usage=self._usage(outcome),
-                    evidence=self.job.evidence(turn, proof=outcome.proof))
+                    evidence=self.job.evidence(turn, proof=outcome.proof, progress=progress))
 
     def _decision(self, s, turn, outcome):
         choices = self.job.rules.choices(s, turn)
