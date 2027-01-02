@@ -23,7 +23,7 @@ A job made with an instance can only be driven from Python. Add
 conversation.
 
 The methods match the commands: `run`, `start`, `pause`, `drain`, `resume`, `note`, `steer`,
-`clear`, `configure`, `effort`, `swap`, `upgrade`, `decide`, `settle`, `retry`, `drop`, `interrupt`,
+`clear`, `capacity`, `configure`, `effort`, `swap`, `upgrade`, `decide`, `settle`, `retry`, `drop`, `interrupt`,
 `restore`, `ask`, `answer`, `enroll`, `admit`, `retire` and `receive`. The read-only
 views are in `cluster_arc.views`. `duplicate(source, target, goal, carry=…)` starts the
 next team.
@@ -99,6 +99,11 @@ Every kind of job uses `open`, `ask`, `start`, `settle`, `continue`, `limit`, `r
 `upgrade`. Flows and teams add `issue` and `configure`. A team also has `decide` and
 `restore`, and a desk has `enroll`, `admit` and `retire`. `turns.py` holds the life of a turn
 that they all share.
+
+A `capacity_ready` event references the limited attempt and its evidence,
+the prior receipt, release and fresh status proof. It shortens that wait.
+It cannot start an attempt, clear a hold or manufacture a response. A normal
+`release` event still records the transition. Old journals require no migration.
 
 ## What stays the same between versions
 

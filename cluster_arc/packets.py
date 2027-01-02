@@ -260,9 +260,18 @@ def _arbiter(job, s, choices):
     return packet.compose(spec, *parts, choices=choices), packet.notes
 
 
+def _withheld(job, turn):
+    from . import reports
+    return turn["choice"] == "return" and reports.read(job, turn).visibility == "withheld"
+
+
 def _reports(packet, s, workers=None):
     for worker in s["reports"] if workers is None else workers:
         turn = s["latest"][worker]
+        if _withheld(packet.job, turn):
+            yield (f"The report of {worker} at event {turn['ended']} was withheld. "
+                   "Only this notice is available. Seek an independent review before relying on it.")
+            continue
         yield packet.report(f"report of {worker} ({turn['choice']})", turn, limit=12 << 10)
 
 
@@ -282,13 +291,23 @@ def _lead(job, s, choices):
     if waiting:
         parts.append("These workers bring a conversation from earlier work: " + ", ".join(waiting)
                      + ". Use the same name to go on with one of them.")
-    blank = sorted(s["turns"].keys() - s["sessions"].keys() - s["active"].keys() - {*CONTROLLERS})
+    from .scheduling import workers
+    independent = s["plan"].get("independent")
+    if independent:
+        parts.append("Independent seats: " + ", ".join(independent)
+                     + ". You can continue while a peer works, including after an independent "
+                     "return. Wait if there is no useful parallel work.")
+    if s["plan"].get("lead_check_seconds"):
+        parts.append("The driver can bring you back for a check while work continues. "
+                     "Use WAIT when no other task is ready.")
+    blank = sorted(set(workers(s)) - s["sessions"].keys() - s["active"].keys() - {*CONTROLLERS})
     if blank:
         logs = s.get("replacements", {})
         parts.append("These workers begin a new conversation with their next task and remember nothing: " + ", ".join(
             worker + (" (a new agent, who gets a log of the seat)" if logs.get(worker) else "")
             for worker in blank) + ". Give them all they need to know.")
-    known = [worker for worker in s["reports"] if seen(s, worker)]
+    known = [worker for worker in s["reports"]
+             if seen(s, worker) and not _withheld(job, s["latest"][worker])]
     new = [worker for worker in s["reports"] if worker not in known]
     if new:
         parts += ["## Returned work", EVIDENCE, *_reports(packet, s, new)]

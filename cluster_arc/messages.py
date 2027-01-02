@@ -333,10 +333,12 @@ class JobMessages:
                       recipient=role, handoff="assignment", **where)
         self.callers[key] = sender
 
+    _intro = staticmethod(intro)
+
     def _plan(self, row, receipt, s, turn, report):
         routed = routes(self.job, row, self.state, s)
         where = place(self.job, turn)
-        said = intro(report, turn, routed)
+        said = self._intro(report, turn, routed)
         if said.strip():
             yield Message(receipt, row["utc"], phase="final", text=said, **where)
         for (kind, worker), body in routed.items():
@@ -389,14 +391,73 @@ class JobMessages:
                 return
         yield Message(receipt, row["utc"], phase=phase, text=body, **where)
 
-    def __call__(self):
-        snapshot = self.progress()
+    def _scan(self):
         with _Observer(self.job.path, self.job.rules) as journal:
             for row, receipt, s in journal.walk(self.state):
                 entries = list(self._project(row, receipt, s))
-                self.finals.extend(entries)
-                self.state = s
+                before, self.state = self.state, s
+                yield row, before, s, entries
+
+    def __call__(self):
+        snapshot = self.progress()
+        for _, _, _, entries in self._scan():
+            self.finals.extend(entries)
         snapshot.messages.extend(self.finals)
+        return snapshot
+
+
+class Transcript(JobMessages):
+    """One observation. A later withdrawal in this scan wins, even outside the time filter."""
+
+    @staticmethod
+    def _intro(report, turn, routed):
+        # Never fall back to a whole inline plan if any task or note was suppressed.
+        return packets.commentary(report, code(turn))
+
+    def __call__(self):
+        snapshot = self.progress()
+        records, notes, tasks, asks = {}, {}, {}, {}
+        completed = set()
+        for row, before, after, entries in self._scan():
+            event, data = row["kind"], row["data"]
+            if event == "retry" and data["role"] not in before["active"]:
+                # The operator took back an unread worker return.
+                prior = before["latest"][data["role"]]
+                records.pop(prior["ended"], None)
+                completed.discard(prior["logical"])
+            if not entries:
+                continue
+            records[row["seq"]] = entries
+            if event == "ask":
+                asks[entries[0].uid] = data["key"]
+            if event != "settle":
+                continue
+            completed.add(before["active"][data["role"]]["logical"])
+            for msg in entries:
+                if not isinstance(msg, Handoff):
+                    continue
+                if msg.handoff == "assignment":
+                    tasks[msg.uid] = after["active"][msg.recipient]["logical"]
+                elif msg.handoff == "note":
+                    # Bind by event and recipient, never by time or repeated text.
+                    added = after["notes"].keys() - before["notes"].keys()
+                    key, = (k for k in added if after["notes"][k]["role"] == msg.recipient)
+                    notes[msg.uid] = key
+
+        # A canceled, dropped or suppressed worker no longer has this assignment.
+        accounted = completed | {t["logical"] for t in self.state["active"].values()}
+        for batch in records.values():
+            for msg in batch:
+                if msg.uid in notes:
+                    note = self.state["notes"][notes[msg.uid]]
+                    if note["closed"] and note["closed"]["by"] == "operator":
+                        continue
+                if msg.uid in asks:
+                    if self.state["asks"][asks[msg.uid]]["status"] in ("interrupted", "dropped"):
+                        continue
+                if msg.uid in tasks and tasks[msg.uid] not in accounted:
+                    continue
+                snapshot.messages.append(msg)
         return snapshot
 
 

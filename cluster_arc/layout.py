@@ -102,8 +102,8 @@ def body(text, width=None, styled=False):
     return "\n".join(INDENT + row if row.strip() else "" for row in rows).strip("\n")
 
 
-def entry(msg, late, width=None, hue=None):
-    """Render one self-contained message. A hue also enables bold marks."""
+def title(msg, late, width=None, hue=None):
+    """One message heading, including the route and provenance when available."""
     final = msg.phase == "final"
     parts = [(clock(msg.time), None), (msg.stream + "/" + msg.role, hue)]
     recipient = getattr(msg, "recipient", None)
@@ -117,8 +117,12 @@ def entry(msg, late, width=None, hue=None):
         value = getattr(msg, name)
         if value is not None:
             parts.append((f"{name} {value}", None))
-    styled = hue is not None
-    return heading(parts, width, styled) + "\n\n" + body(msg.text, width, styled)
+    return heading(parts, width, hue is not None)
+
+
+def entry(msg, late, width=None, hue=None):
+    """Render one self-contained message. A hue also enables bold marks."""
+    return title(msg, late, width, hue) + "\n\n" + body(msg.text, width, hue is not None)
 
 
 class Terminal:

@@ -240,7 +240,7 @@ class Rules:
     def again(s, turn, request, **changes):
         """Give the same logical turn a new one-use attempt."""
         turn = without(turn, "started", "settled", "ended", "choice", "report", "file", "held", "until",
-                       "ran", "arrived", "interrupted", "shown")
+                       "ran", "arrived", "interrupted", "shown", "limit_detected")
         turn |= dict(id=ticket(s, turn["role"]), attempt=turn["attempt"] + 1, status="issued",
                      request=pin(request)) | changes
         return s | dict(active=s["active"] | {turn["role"]: turn})
@@ -416,7 +416,15 @@ class Rules:
         until = reset_at(d["detected"], s["plan"].get("window", 18000), started=d["started"],
                          reset=d["reset"])
         return self.update(s, turn, status="limited", until=until, ran=ran, shown=d["evidence"],
-                           arrived=d["session"] is not None)
+                           arrived=d["session"] is not None, limit_detected=d["detected"])
+
+    def on_capacity_ready(self, s, d, at):
+        """Only shorten the wait. The driver still owns the normal release and start."""
+        from .capacity import advance
+        fields(d, ("role", "id", "basis", "observation"))
+        turn = self.active(s, d, "limited")
+        require(d["basis"] == turn["shown"], "A different limit was checked")
+        return self.update(s, turn, until=advance(s, turn, d["observation"], at))
 
     def on_release(self, s, d, at):
         """Reissue a limited turn after the reset, or at once on the backup profile."""

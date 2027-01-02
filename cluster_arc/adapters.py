@@ -5,6 +5,7 @@ touches the journal, decides who works next or retries on its own. Anything it
 cannot explain should be raised, which holds the turn for an operator.
 """
 from dataclasses import MISSING, asdict, dataclass, fields as members
+from dataclasses import replace
 import importlib.util
 import os
 from pathlib import Path
@@ -164,6 +165,26 @@ class Adapter:
         Each has a name, remaining from 0 to 1 and, if known, started and reset.
         """
 
+    # An adapter that can reconstruct a limit from durable evidence may require
+    # this proof again immediately before admitting a continuation.
+    recheck_limits = False
+
+    def recorded_limit(self, outcome, proof):
+        """Reproduce any adapter-specific enrichment made at settlement.
+
+        Usually the reconstructed outcome already has the exact recorded proof.
+        Adapters which attached a status observation must validate it again.
+        """
+        return outcome
+
+    def capacity(self, turn, receipt):
+        """A single independent provider check without sending a prompt.
+
+        Return None or a dict with available (bool), checked (epoch seconds)
+        and proof (a digest of the sanitized provider evidence).
+        """
+        raise Hold("The adapter cannot check for an early reset")
+
     def fork(self, role, session, position, target, new_role):
         """Copy a conversation for a role of the new job in the directory target.
 
@@ -210,6 +231,19 @@ def request(turn):
 
 
 RESULTS = {"done": Done, "continue": Continue, "limited": Limited, "refused": Refused}
+
+
+def original_request(turn):
+    """Restore the original input when inspecting an attempt before a reset.
+
+    An admitted limit has already moved the session and may have changed
+    the next prompt. All immutable fields must still match the sealed request.
+    """
+    saved = load(turn.folder / "request.json")
+    prior = replace(turn, prompt=saved["prompt"].encode(), session=saved["session"],
+                    position=saved["position"], history=saved.get("history"))
+    require(canonical(request(prior)) == canonical(saved), "This request belongs to another attempt")
+    return prior
 
 
 def returned(result, key):

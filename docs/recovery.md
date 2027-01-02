@@ -103,3 +103,21 @@ new journal in its place, since that could repeat everything the old one had pai
 
 `cluster-arc verify JOB` replays the journal and checks every prompt, report, snapshot
 and piece of evidence that it refers to.
+
+## Capacity restored early
+
+Normally let the driver wait for the reported reset. When the adapter has
+a separate provider status channel, check a **limited** role once using the
+current receipt from `status`.
+
+```text
+cluster-arc capacity JOB ROLE --expect RECEIPT
+```
+
+This command sends no prompt. It checks the prior attempt, asks for fresh
+evidence and rechecks the receipt under lock. Only confirmed availability
+can shorten the wait. Unknown, stale, conflicting or exhausted evidence
+cannot do so. An ordinary driver must still be running or resumed. An
+interrupted attempt or ambiguous failure needs normal settlement first.
+An admitted turn continues at its verified position. Before intake the
+original task is retained.

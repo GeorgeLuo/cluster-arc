@@ -12,12 +12,15 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
 
 from cluster_arc import (Continue, Job, Limited, Refused, Unsent, __version__,  # noqa: E402
                          duplicate)
-from cluster_arc.journal import Journal  # noqa: E402
+from cluster_arc.journal import Journal
+from cluster_arc.flow import Flow
+from cluster_arc.records import digest  # noqa: E402
 from support import DESK, FLOW, TEAM, Clock, Script, done, plan, routine  # noqa: E402
 
 FOLDER = Path(__file__).resolve().with_name("journals")
@@ -259,6 +262,35 @@ class Examples:
         return job
 
 
+def early_reset(place):
+    """An invented example with fixed times, paths and digests for replay."""
+    path, rules = place / "early.sqlite", Flow()
+    with patch("cluster_arc.journal.now", return_value="2030-01-01T00:00:00+00:00") as now:
+        state = Journal.create(path, rules, digest("build"),
+                               dict(run=digest("example"), adapter="demo", work="/work", plan=FLOW))
+        with Journal(path, rules, readonly=False) as journal:
+            role = rules.due(state)
+            state = journal.record(state, "issue", dict(role=role, request=digest("request"), notes=[]))
+            attempt = state["active"][role]["id"]
+            state = journal.record(state, "start", dict(role=role, id=attempt))
+            state = journal.record(state, "limit", dict(role=role, id=attempt, detected=1893456000,
+                                   started=None, reset=1893459600, evidence=digest("limit"),
+                                   session=None, position=None, usage=None))
+            now.return_value = "2030-01-01T00:00:10+00:00"
+            observation = dict(checked=1893456010, proof=digest("status"), available=True,
+                               receipt=state["receipt"], release=state["release"], attempt=attempt)
+            journal.record(state, "capacity_ready", dict(role=role, id=attempt, basis=digest("limit"),
+                                                          observation=observation))
+            return render(journal)
+
+
+def render(journal):
+    rows = [raw.decode() for raw, in journal.db.execute("select raw from events order by seq")]
+    state = journal.replay()
+    end = dict(state=state, checkpoint=journal.rules.checkpoint(state))
+    return "\n".join([*rows, json.dumps(end, sort_keys=True)]) + "\n"
+
+
 def record(place):
     """Run every example below an empty directory. Yield (name, events and final state as text)."""
     make = Examples(place)
@@ -268,10 +300,8 @@ def record(place):
                 stopped=make.stopped(), swap=make.swap(), steer=make.steer())
     for name, job in jobs.items():
         with Journal(job.path, job.rules) as journal:
-            rows = [raw.decode() for raw, in journal.db.execute("select raw from events order by seq")]
-            state = journal.replay()
-        end = dict(state=state, checkpoint=job.rules.checkpoint(state))
-        yield name, "\n".join([*rows, json.dumps(end, sort_keys=True)]) + "\n"
+            yield name, render(journal)
+    yield "capacity", early_reset(place)
 
 
 def write(version=__version__, folder=FOLDER):
