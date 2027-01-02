@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 
-from . import __version__, messages, views
+from . import __version__, catalog, export, messages, views
 from .duplicate import duplicate
 from .job import KINDS, Job
 from .records import Hold, Interrupted, Pending, decode, read, require
@@ -19,9 +19,12 @@ create and watch
   create JOB              create a job from a plan, without starting it
   run JOB                 drive it here          start JOB    drive it in the background
   status JOB              what it is doing and what it waits for
+  register JOB NAME       name a job for read-only discovery
+  list [DIR]              list the registered names under one private directory
   jobs [DIR]              one line for every job in a directory
   wait JOB                block until it is finished or needs you
   messages JOB            what the agents said, optionally followed live
+  export JOB              save the visible conversation as text, optionally in parts
   log JOB                 every event            usage JOB    tokens and provider meters
   verify JOB              replay the journal and check all evidence
 
@@ -37,6 +40,7 @@ steer
   upgrade JOB             accept changed code
 
 when an attempt is uncertain
+  capacity JOB ROLE       check a limit once against fresh provider evidence
   settle JOB ROLE         accept what its evidence shows
   retry JOB ROLE          send the same request again, if nothing came of it
   drop JOB ROLE REASON    give up on it          interrupt JOB ROLE   stop a turn
@@ -75,6 +79,10 @@ def parser():
 
     verb("example", "Print a sample plan.", job=False).add_argument("kind", choices=sorted(KINDS))
     make = verb("create", "Create a job. Nothing starts until run or start.")
+    make.add_argument("--name", metavar="NAME", help="register under the private parent directory")
+    verb("register", "Register an existing job for local readers.", "name")
+    verb("list", "List registered jobs.", job=False).add_argument(
+        "folder", nargs="?", type=Path, default=Path("."))
     make.add_argument("--plan", type=Path, required=True, help="plan as a JSON file")
     make.add_argument("--adapter", required=True,
                       help="your adapter.py, or one of: command, files, demo")
@@ -86,6 +94,8 @@ def parser():
     verb("run", "Drive the job in this terminal until it has nothing left to do."
          ).add_argument("--once", action="store_true", help="start what is due once, then stop")
     verb("start", "Drive the job in the background. It survives a disconnect.")
+    capacity = verb("capacity", "Check whether capacity has returned before the reset.", "role")
+    capacity.add_argument("--expect", required=True, metavar="RECEIPT", help="current job receipt")
     verb("status", "Show what the job is doing and what it waits for.")
     verb("jobs", "Show every job in a directory.", job=False).add_argument(
         "folder", nargs="?", type=Path, default=Path("."))
@@ -95,8 +105,13 @@ def parser():
     log.add_argument("--role")
     log.add_argument("--turn", type=int)
     log.add_argument("--id", help="only this question")
-    messages.options(verb("messages", "Show what the agents said, and to whom. Also reads a directory of "
-                          "projected .jsonl files."))
+    for name, configure, help_text in (
+            ("messages", messages.options, "Show what agents said. Also reads a directory of projected .jsonl files."),
+            ("export", export.options, "Save a snapshot of visible messages and handoffs as UTF-8 text.")):
+        command = verb(name, help_text, job=False)
+        command.add_argument("job", help="job directory, or exact name with --catalog")
+        command.add_argument("--catalog", type=Path, metavar="DIR", help="select by registered name in DIR")
+        configure(command)
     verb("usage", "Show tokens per role.").add_argument(
         "--meters", action="store_true", help="also ask the adapter for the provider's meters")
     verb("verify", "Replay the journal and check every byte it refers to.")
@@ -150,6 +165,7 @@ def parser():
     verb("dispatch", "Write the next dispatch for a team that has no arbiter agent.")
     verb("approve", "Approve the candidate of a team that has no arbiter agent.")
     copy = verb("duplicate", "Start the next team from an approved one.")
+    copy.add_argument("--name", metavar="NAME", help="register under the private parent directory")
     copy.add_argument("target", type=Path, help="new job directory")
     copy.add_argument("--goal", type=Path, required=True,
                       help="what the new team must achieve, as a text file")
@@ -207,20 +223,41 @@ def execute(args):
         for row in views.overview(args.folder.resolve(), Job):
             show(row)
         return None
-    if verb == "messages":
-        if args.job.is_dir() and not (args.job / "journal.sqlite").exists():
-            return messages.display(messages.Directory(args.job), args)
-        return messages.display(messages.JobMessages.open(args.job, handoffs=not args.no_handoffs), args)
+    if verb == "register":
+        return show(catalog.register(args.job, args.name))
+    if verb == "list":
+        for name in sorted(catalog.discover(args.folder)):
+            print(name)
+        return None
+    if verb in ("messages", "export"):
+        root, check = Path(args.job), None
+        if args.catalog:
+            entry, check = catalog.resolve(args.catalog, args.job)
+            root = entry.root
+        if verb == "export":
+            return export.write(root, args, check=check)
+        if not check and root.is_dir() and not (root / "journal.sqlite").exists():
+            return messages.display(messages.Directory(root), args)
+        source = messages.JobMessages.open(root, handoffs=not args.no_handoffs)
+        return messages.display(catalog.guarded(source, check), args)
+    if verb in ("create", "duplicate") and args.name is not None:
+        catalog.label(args.name)
     if verb == "create":
         job = Job.create(args.job, decode(file(args.plan)), adapter=args.adapter, work=args.work,
                          goal=args.goal and file(args.goal), inputs=args.inputs,
                          carry=carried(args.carry))
+        if args.name:
+            catalog.register(job.root, args.name)
         return show(views.status(job))
     job = Job(args.job, expect=getattr(args, "expect", None),
               notify=lambda event: show(event, sys.stderr))
     if verb == "duplicate":
-        return show(views.status(duplicate(job, args.target, file(args.goal), adapter=args.adapter,
-                                           carry=carried(args.carry, job))))
+        new = duplicate(job, args.target, file(args.goal), adapter=args.adapter, carry=carried(args.carry, job))
+        if args.name:
+            catalog.register(new.root, args.name)
+        return show(views.status(new))
+    if verb == "capacity":
+        return show(job.capacity(args.role))
     if verb == "run":
         signal.signal(signal.SIGTERM, signal.default_int_handler)
         s = job.run(once=args.once)

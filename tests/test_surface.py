@@ -14,13 +14,13 @@ import unittest
 sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
 
 import cluster_arc  # noqa: E402
-from cluster_arc import (Job, adapters, bundle, checks, cli, journal, process, records, sqlite_copy,  # noqa: E402
+from cluster_arc import (Job, adapters, bundle, checks, cli, journal, process, records, reports, sqlite_copy,  # noqa: E402
                          streams, usage, views)
 from cluster_arc.job import KINDS  # noqa: E402
 from support import DESK, FLOW, TEAM, Clock, Script  # noqa: E402
 
 RECORD = Path(__file__).resolve().with_name("surface.txt")
-MODULES = bundle, journal, process, records, sqlite_copy, streams, usage, views
+MODULES = bundle, journal, process, records, reports, sqlite_copy, streams, usage, views
 VERBS = cli.parser()._subparsers._group_actions[0].choices
 
 

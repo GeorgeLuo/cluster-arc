@@ -160,3 +160,27 @@ A held turn waits for you, however long that takes, so arrange to hear about it.
 
 Keep jobs on a local disk. Do not delete `driver.lock`. The lock is not the file itself, so a
 file that is left over does no harm.
+
+## Check the code running a job
+
+`status` includes a `build` object with the running package version, module
+digest, pinned module digest and match flag. Check the full release too.
+A package match alone says nothing about an adapter, its permissions or the
+contents of a mutable work directory. Resolve profiles from the active request
+first. `resolved_workers` also includes named seats before first use.
+
+A restricted launcher can keep a fixed entry and import the selected package
+from an immutable copy. Use `Job.check_release()` before operations and
+`views.status(job)`, `views.verify(job)` and `messages.display` for normal
+readback. A one-member desk can own a single durable task. The requesting
+process queues it with `Job.ask` and an independent Arc driver runs the desk.
+The task owner needs no running parent. Bind a unique key and verify the
+opening, profile and source before launch. Keep the writable project separate
+from both the runtime and the review base.
+
+For a managed reader, use `catalog.discover` with a trusted admission function
+that verifies the entry, release, name and opening. Reserve fixed aliases and
+check selection before and after each read. Record the name under the site's
+admission lock and verify discovery as part of provisioning. A registration
+file alone grants no trust. Read `messages.Transcript` and use `export.render`
+for the same visible stream. Keep privileged readers on stdout only.

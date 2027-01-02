@@ -19,6 +19,7 @@ import secrets
 import sys
 import time
 
+from . import capacity
 from .adapters import (Adapter, Continue, Done, Limited, Refused, Running, Turn, Unsent, load_adapter,
                        outcome, package_release)
 from .checks import count, label, name, text
@@ -333,7 +334,22 @@ class Job(_JobFiles):
                 # The adapter must see the original prompt and position, before the refusal.
                 earlier |= dict(request=refused["request"], session=refused["session"])
                 known = s | dict(sessions=s["sessions"] | {turn["role"]: dict(position=refused["position"])})
-            found = self.explain(known, earlier)
+            if not ground["empty"] and self.adapter.recheck_limits:
+                # A limited segment has already advanced the journal. Inspect
+                # exactly what went out, never the newly composed continuation.
+                evidence = self.objects.load(ground["evidence"])
+                prior = capacity.original_request(self.view(known, earlier))
+                try:
+                    found = self.adapter.inspect(prior)
+                except Exception as exc:
+                    found = exc
+                current = self.view(s, turn)
+                if (evidence["files"] != self._files(ground["id"])
+                        or not capacity.matches(self, found, current, ground["evidence"])
+                        or found.session and turn["request"] == turn["task"]):
+                    return changed
+            else:
+                found = self.explain(known, earlier)
             if isinstance(found, (Done, Running) + ((Continue, Limited) if ground["empty"] else ())):
                 return f"Attempt {attempt} was not over or not empty after all"
             if ground["empty"]:
@@ -345,6 +361,10 @@ class Job(_JobFiles):
                 if not self._intact(ground):    # The files may have changed during inspection.
                     return changed
         return None
+
+    def capacity(self, role):
+        """Ask for one provider status check on a limited attempt at the expected receipt."""
+        return capacity.recheck(self, name(role), self.adapter.capacity)
 
     def post(self, s, note):
         """Put a new note into the inbox of a running attempt. The journal decides what is unread."""

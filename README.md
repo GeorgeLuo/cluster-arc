@@ -95,6 +95,9 @@ is evidence, or your word, that nothing came of it.
 * [Steer a team](docs/teams.md#steer-a-running-team) at work, or a lead that waits for its workers
 * [Give a seat to another agent](docs/members.md#give-a-seat-to-another-agent), with or without the history
 * [Follow what the agents say](docs/messages.md) and to whom, live or as JSON
+* [Download a conversation](docs/messages.md#download-a-conversation) with `cluster-arc export JOB`
+* [Find named jobs](docs/messages.md#find-a-job-by-name) with `cluster-arc list DIR`
+* [Run independent workers](docs/teams.md#independent-workers) while the lead reviews results
 * [Update a deployment](docs/deploying.md), go back, or move a running cluster in
 * [Use it from Python](docs/library.md), including the journal format
 * `cluster-arc --help` lists every command, and `cluster-arc COMMAND --help` its options

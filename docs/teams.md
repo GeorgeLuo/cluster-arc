@@ -238,3 +238,31 @@ copied. To carry a member your adapter has to support [`fork`](adapters.md#carry
 
 A team with another plan can start with an earlier member too, or with one from a
 desk. See [Give a member a seat in another job](members.md#give-a-member-a-seat-in-another-job).
+
+## Independent workers
+
+For a reviewer and an implementer that can work separately, add these
+top-level fields to a team plan.
+
+```json
+{
+  "parallel": 2,
+  "independent": ["reader", "builder"],
+  "lead_check_seconds": 1800
+}
+```
+
+After the lead starts one independent worker, the lead gets one opportunity
+to assign another free seat. It can also wait. A return from an independent
+worker wakes the lead even during a wait for all. The lead cannot reassign
+a seat that was busy when its turn began. A later return stays unread until
+the next lead turn. Stops and final review retain the normal join rules.
+The concurrency limit and per-role profiles still apply. Give each writer
+its own paths or private copy in the adapter.
+
+Both settings are optional. Without `independent`, ordinary wait rules apply.
+A positive `lead_check_seconds` allows a lead check during prolonged work.
+It counts from the later of the earliest running worker's start and the last
+lead decision. A check can cost a lead turn. It never ends a worker turn.
+There is no check while paused, after a fault, or when all workers are
+waiting for capacity. A return or steer can wake the lead earlier.

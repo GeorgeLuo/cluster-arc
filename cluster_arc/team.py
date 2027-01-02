@@ -14,6 +14,9 @@ The arbiter seat belongs to an agent, or to the operator when the plan leaves
 it empty. The rules check order, identity and evidence. They cannot tell
 whether a report is true, which is the arbiter's job.
 """
+from datetime import datetime
+
+from . import scheduling
 from .asks import Asks
 from .checks import count, fields, name, pin
 from .records import require
@@ -46,12 +49,18 @@ def _worker(plan, role):
 
 def check(plan):
     fields(plan, ("kind", "roles"), ("parallel", "window", "max_turns", "ignore",
-                                    "worker_efforts", "worker_profiles"))
+                                    "worker_efforts", "worker_profiles", "independent",
+                                    "lead_check_seconds"))
     fields(plan["roles"], (*CONTROLLERS, "worker"))
     for role, spec in plan["roles"].items():
         if role != "arbiter" or spec is not None:
             role_settings(spec)
     count(plan.get("parallel", 1), 1)
+    seats = plan.get("independent", [])
+    require(type(seats) is list and all(name(r) not in RESERVED for r in seats)
+            and len(seats) == len(set(seats)), "Give distinct worker names for independent seats")
+    if "lead_check_seconds" in plan:
+        count(plan["lead_check_seconds"], 1)
     ignored = plan.get("ignore", [])
     require(type(ignored) is list and all(type(part) is str for part in ignored),
             "Ignore is a list of file or directory names")
@@ -121,6 +130,7 @@ class Team(Asks):
         levels = s["plan"].get("worker_efforts", {})
         require(name(role) not in RESERVED and
                 (role in levels or role in s["turns"] or role in s["sessions"]
+                 or role in s["plan"].get("independent", ())
                  or role in s["plan"].get("worker_profiles", {})), "Unknown worker")
         spec = _worker(s["plan"], role)
         if role in s["switched"]:
@@ -128,6 +138,19 @@ class Team(Asks):
             return spec["backup"]
         profile = spec["profile"]
         return profile | dict(effort=levels[role]) if role in levels else profile
+
+    def resolved_profile(self, s, role):
+        """The actual issued settings take precedence over next-task defaults."""
+        if role in s["active"]:
+            return s["active"][role]["profile"]
+        if role not in CONTROLLERS:
+            return self.worker_profile(s, role)
+        return self.role(s, role)["backup" if role in s["switched"] else "profile"]
+
+    def check_at(self, s):
+        if s["phase"] == "work" and not self.due(s) and not self.closed(s):
+            return scheduling.deadline(s, s["plan"].get("lead_check_seconds"), scheduling.workers(s))
+        return None
 
     def issue(self, s, role, *args, **about):
         if role not in CONTROLLERS and role not in s["turns"]:
@@ -140,6 +163,9 @@ class Team(Asks):
         if s["phase"] == "work" and s["active"]:
             # A stop ends the round for everyone, so then the lead waits for all in any case.
             early = s["until"] == "any" and s["unread"] or steered(s, "lead")
+            seats = s["plan"].get("independent", ())
+            if seats and (set(seats).intersection(s["unread"]) or scheduling.opportunity(s, seats)):
+                early = True
             return "lead" if early and not s["fault"] and "lead" not in s["active"] else None
         if s["active"] or s["phase"] == "approved":
             return None
@@ -177,7 +203,12 @@ class Team(Asks):
 
     def on_issue(self, s, d, at):
         fields(d, ("role", "request", "notes", "snapshot"))
-        require(d["role"] == self.due(s) and not self.closed(s), "No turn is due for this role")
+        due = self.due(s)
+        if due is None:
+            when = self.check_at(s)
+            if when is not None and datetime.fromisoformat(at).timestamp() >= when:
+                due = "lead"
+        require(d["role"] == due and not self.closed(s), "No turn is due for this role")
         about = {}
         if d["role"] == "lead":
             # Who was at work decides what the lead can do now, even if they return meanwhile.

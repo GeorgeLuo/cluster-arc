@@ -29,6 +29,101 @@ or hidden reasoning. Only a dispatch or approval that you write in the seat of t
 looks like a secret is withheld. No filter finds every secret, so an adapter must only pass on what
 may be seen.
 
+## Download a conversation
+
+`export` takes one read-only snapshot of a team, desk or flow, running or
+finished. With the example above, these commands print it, save a file,
+then check that a split download has exactly the same bytes.
+
+```sh
+cluster-arc export poem
+cluster-arc export poem --output poem.txt
+cluster-arc export poem -o poem-parts --part-size 1KiB
+cat poem-parts/pt-*.txt | cmp - poem.txt
+```
+
+For a remote job, run this on your laptop. Use SSH without a terminal
+so the connection preserves the original UTF-8 bytes and line endings.
+
+```text
+umask 077
+ssh -T host 'cluster-arc export poem' > poem.txt
+ssh -T host 'cluster-arc export poem --start 2025-02-01T09:00:00-05:00 --end 2025-02-01T15:00:00Z' > hour.txt
+```
+
+Both bounds are optional. Give ISO 8601 times with seconds, up to nine
+fractional digits and either `Z` or an explicit `±HH:MM` offset. The first
+instant counts and the last one does not. The example covers one hour.
+A reversed range is an error. Equal bounds give an empty download.
+
+To retrieve individual parts from one snapshot, choose a new directory
+on the host and a fresh local folder.
+
+```text
+ssh -T host 'cluster-arc export poem -o poem-parts --part-size 8MiB'
+local_dir=$(mktemp -d)
+scp -r host:poem-parts "$local_dir/"
+cat "$local_dir"/poem-parts/pt-*.txt > "$local_dir/poem.txt"
+```
+
+* `--output` (`-o`) creates a private file, or a private directory with
+  `--part-size`. Choose a new path outside the job and its work directory.
+  Existing destinations are refused. Shell redirection can overwrite an
+  existing local file, so choose a new name there too.
+* The size is an integer byte limit including headings and newlines.
+  `KB`, `MB`, `GB` use powers of 1000 and `KiB`, `MiB`, `GiB` powers of 1024.
+  The minimum is four bytes. Even one long message can span files.
+  Each part is valid UTF-8. Names start at `pt-01.txt` and widen together
+  to keep filename order. An empty result gives zero bytes, or one empty part.
+* Only the conversation goes to standard output. It uses the same UTC
+  order, ties, routes and visibility rules as `messages`. Headings start in
+  column one. Nonempty body lines have four extra spaces, preserving code,
+  tabs and blank lines without color or wrapping. Coverage warnings go to
+  standard error. A live scan includes complete records as observed in each
+  stream. It does not wait for a partial line or the end of the job.
+* Export checks the whole journal for withdrawals before filtering by time.
+  It omits canceled assignments, cleared instructions and retracted returns.
+  A handoff records routing, not confirmed receipt. Keep the download private.
+  The reader uses only the job's visible projection and never imports its adapter.
+
+For a single SSH transfer of numbered parts, omit `-o`. Redirect the binary
+tar stream to a fresh file. Extract it only after the command succeeds.
+
+```text
+umask 077
+folder=$(mktemp -d)
+ssh -T host 'cluster-arc export poem --part-size 8MiB' > "$folder/download.tar" &&
+  tar -xf "$folder/download.tar" -C "$folder" &&
+  cat "$folder"/pt-*.txt > "$folder/poem.txt"
+```
+
+The archive supports at most 9,999 parts of up to 64 MiB each. Narrow the
+range or write parts on the host for larger jobs. Use `--check` without
+`-o` to print one JSON summary with the journal sequence, number of messages,
+parts, coverage issues and SHA-256 and byte counts for both joined text
+and the transfer. This reads the same projection without printing any body.
+Each invocation observes the job anew. Compare hashes at a stable boundary.
+
+## Find a job by name
+
+Use a private directory of jobs. `create` and `duplicate` accept `--name`.
+Use `register` to name an existing job, including a job created before an
+interrupted registration. Confirm the directory before repeating a command.
+
+```text
+cluster-arc register jobs/poem Example_1
+cluster-arc list jobs
+cluster-arc export Example_1 --catalog jobs --check
+cluster-arc messages Example_1 --catalog jobs --follow
+```
+
+Names are exact, start with an ASCII letter and allow letters, digits,
+underscores, dots and hyphens, up to 64 characters. Only direct children with
+a matching opening receipt qualify. Copies and case-insensitive collisions
+make a selection ambiguous. The same registration is safe to repeat.
+Registration does not start a driver or change who can read a job. A name
+cannot replace another registration. Without `--catalog`, use paths as before.
+
 ## Reading the output
 
 Each entry is a heading, a blank line and an indented message. Another blank

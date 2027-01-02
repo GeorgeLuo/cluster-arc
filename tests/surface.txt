@@ -1,12 +1,16 @@
 command example kind
-command create job --plan --adapter [--goal] [--inputs] [--work] [--carry]
+command create job [--name] --plan --adapter [--goal] [--inputs] [--work] [--carry]
+command register job name
+command list [folder]
 command run job [--once]
 command start job
+command capacity job role --expect
 command status job
 command jobs [folder]
 command wait job
 command log job [--last] [--role] [--turn] [--id]
-command messages job [--last] [--follow] [--role] [--handoffs] [--no-handoffs] [--width] [--color] [--plain] [--json]
+command messages job [--catalog] [--last] [--follow] [--role] [--handoffs] [--no-handoffs] [--width] [--color] [--plain] [--json]
+command export job [--catalog] [--start] [--end] [--output] [--check] [--part-size]
 command usage job [--meters]
 command verify job
 command pause job [--expect]
@@ -27,7 +31,7 @@ command interrupt job [--expect] role [--force] [--turn] [--id]
 command restore job [--expect]
 command dispatch job [--expect]
 command approve job [--expect]
-command duplicate job target --goal [--carry] [--adapter]
+command duplicate job [--name] target --goal [--carry] [--adapter]
 command ask job role [--id] [--profile] [--no-wait]
 command answer job id [--wait] [--json]
 command enroll job [--expect] role member
@@ -37,17 +41,19 @@ command receive job file
 prints check: adapter changes checkpoint driver installed paused receipt release review
 prints log: at attempt choice effort event history key notes profile receipt role seq steer turn workers
 prints notes: about at by note receipts role state steer text turn turns
-prints status: active approval driver finished job kind last members open_notes paused phase questions receipt release replacements reports round seq state step stopped waiting_for work worker_efforts worker_profiles
+prints status: active approval build driver finished job kind last members open_notes paused phase questions receipt release replacements reports resolved_workers round seq state step stopped waiting_for work worker_efforts worker_profiles
 prints usage: meters roles
 prints verify: attempts checkpoint events objects receipt release verified
-events desk: admit ask cancel clear configure continue drop enroll hold interrupt limit note pause release resume retire retry settle start swap upgrade
-events flow: ask cancel clear configure continue drop hold interrupt issue limit note pause release resume retry settle start swap upgrade
-events team: ask cancel clear configure continue decide drop hold interrupt issue limit note pause release restore resume retry settle start swap upgrade
+events desk: admit ask cancel capacity_ready clear configure continue drop enroll hold interrupt limit note pause release resume retire retry settle start swap upgrade
+events flow: ask cancel capacity_ready clear configure continue drop hold interrupt issue limit note pause release resume retry settle start swap upgrade
+events team: ask cancel capacity_ready clear configure continue decide drop hold interrupt issue limit note pause release restore resume retry settle start swap upgrade
 cluster_arc.Adapter(root)
 cluster_arc.Adapter.run(turn, say)
 cluster_arc.Adapter.inspect(turn)
 cluster_arc.Adapter.interrupt(turn, force)
 cluster_arc.Adapter.meter(profile)
+cluster_arc.Adapter.recorded_limit(outcome, proof)
+cluster_arc.Adapter.capacity(turn, receipt)
 cluster_arc.Adapter.fork(role, session, position, target, new_role)
 cluster_arc.Adapter.adopt(role, session)
 cluster_arc.Adapter.check_profile(role, profile)
@@ -63,6 +69,7 @@ cluster_arc.Interrupted
 cluster_arc.Job(root, *, adapter=, expect=, clock=, wait=, poll=, notify=)
 cluster_arc.Job.create(root, plan, *, adapter, goal=, inputs=, work=, carry=, prepare=, **options)
 cluster_arc.Job.state()
+cluster_arc.Job.capacity(role)
 cluster_arc.Job.pause()
 cluster_arc.Job.drain()
 cluster_arc.Job.resume()
@@ -154,6 +161,9 @@ records.Objects.tree(root, ignore=)
 records.Objects.write(entry, path, *, writable=)
 records.Objects.restore(key, root, *, writable=)
 records.Objects.reset(key, root, kept, ignore=)
+reports.Report: role number attempt sequence visibility text
+reports.read(job, turn)
+reports.withheld_origin(job, role, sequence, receipt)
 sqlite_copy.snapshots(paths, scratch)
 streams.decode(raw)
 streams.names(directory, *, directories=)
@@ -164,6 +174,7 @@ usage.counts(values)
 usage.aggregate(rows)
 usage.normalize(report, previous=)
 views.waiting(job, s, driven)
+views.build(job, state=)
 views.status(job)
 views.overview(folder, opened)
 views.rest(job, sleep)

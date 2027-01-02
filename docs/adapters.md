@@ -410,3 +410,71 @@ What the operator said has the kind `input`, and only goes to the new agent with
 `assignment`, `dispatch` and `note` are for what another agent said to this one. Leave out raw
 requests, tools and hidden reasoning. An export with something that looks like a secret is refused.
 Return `None` to have the log made from the journal, and raise `Hold` if you cannot vouch for it.
+
+## Controls, foreground work and capacity
+
+* While holding `Job.change()`, call `controls.action(state, turn, row)` on a
+  pending inbox row and durably claim it before sending a byte. Skip a
+  withdrawn row. Keep distinct evidence of a send, acceptance, actual
+  delivery and terminal result. Use `controls.withdraw` for an operator's
+  unsent turn-only input only when the sender uses the same lock and
+  `unclaimed` can positively exclude any possible delivery. Never replay a
+  partial write. A cooperative stop still needs proof that work ended.
+* For a protocol with queued, started and terminal command markers,
+  `controls.command_step` checks order within one authenticated command.
+  The adapter binds every auxiliary command to its claim, verifies messages,
+  tools, identity and final outcome and rejects unresolved controls.
+  `controls.incident` builds a local reference from allowed codes and the
+  current receipt. It issues no commands and sends nothing.
+* `foreground.serve(dispatch, directory)` handles a line-oriented JSON-RPC
+  tool channel. Give clients of the same attempt one trusted private
+  directory outside the agent's workspace. Calls use a nonblocking directory
+  lock. A second call during a foreground operation receives an error.
+  EOF waits for the active operation. The dispatcher must save genuine exit
+  evidence before returning. A client timeout alone proves neither failure
+  nor safe retry. Configure the client for the actual tool duration.
+  `foreground.drain` consumes all output with bounded head and tail capture.
+* Set `Adapter.recheck_limits = True` only when `inspect` reconstructs the
+  exact `Limited` outcome from the sealed original request and attempt files.
+  Arc checks it again before resending or continuing. If settlement added an
+  observation, validate it again in `recorded_limit(outcome, proof)`.
+  Implement `capacity(turn, receipt)` only with a trusted, non-inference status
+  channel. Return `None` for unknown, otherwise a dict with a boolean
+  `available`, integer UTC epoch seconds `checked`, and `proof` containing
+  the SHA-256 of the sanitized observation. The check must postdate the
+  limit, be at most two minutes old and apply to this role and attempt.
+
+## When a worker report is withheld
+
+A worker can complete successfully even when the channel can deliver only a
+withholding notice. The latest worker return in `status` has a
+`report_visibility` field. The lead and reviewer receive an explicit notice
+in place of a withheld return, including for large reports. A later prompt
+continues to identify that gap while the report remains current.
+
+For a result tool, check the caller's access and select the return from the
+job's verified state. Use the same projection before recording what was read.
+
+```python
+# result_tool.py
+from cluster_arc import reports
+
+
+def result_for_lead(job, worker):
+    turn = job.state()["latest"][worker]
+    result = reports.read(job, turn)
+    if result.visibility == "withheld":
+        return {"withheld": True, "sequence": result.sequence}
+    return {"report": result.text, "sequence": result.sequence}
+```
+
+Record a read only after successful delivery. Include the sequence and role in
+the receipt. Several turns can have the same text and digest. When an
+independent review is needed, `reports.withheld_origin(job, role, sequence, receipt)`
+checks the exact settlement against a trusted journal receipt and returns its
+identity and evidence references. It cannot recover text. A deployment may
+offer a separately reviewed result from independent evidence to the authorized
+recipient. Keep that result distinct from the original, bind it to this origin,
+and retain the withholding notice. An acknowledgment of the notice proves
+neither review of the work nor permission to repeat it. Keep the original
+transport evidence private.

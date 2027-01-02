@@ -122,6 +122,14 @@ class Driver:
         """Compose and record the next turn, if the rules say that a role is due."""
         job, rules = self.job, self.job.rules
         role = rules.due(s)
+        if role in (None, "lead") and job.kind == "team":
+            # A restricted ruleset may project a scheduled lead check as due
+            # in older journals. Respect its earliest time in either case.
+            when = rules.check_at(s)
+            if when is not None:
+                if job.clock() < when:
+                    return s
+                role = "lead"
         if role is None or rules.closed(s):
             return s
         about = {}

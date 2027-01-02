@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 
+from . import reports
 from .journal import Journal
 from .records import Hold, busy, digest, hashfile, require, scan
 from .turns import late_notes, open_notes
@@ -70,6 +71,19 @@ def waiting(job, s, driven):
     return state, lines
 
 
+def build(job, state=None):
+    """Compare common code independently of the job-specific adapter and release."""
+    from . import __version__
+    from .adapters import package_release
+    release = (state or job.state())["release"]
+    modules = package_release()
+    saved = job.objects.root / release
+    package = job.objects.load(release)[0] if saved.exists() else None
+    return dict(version=__version__, runtime=digest(modules) if modules else None,
+                pinned=digest(package) if package else None,
+                matched=bool(modules and package and modules == package))
+
+
 def status(job):
     s = job.state()
     driven = busy(job.root / "driver.lock")
@@ -78,11 +92,13 @@ def status(job):
     def brief(turn):
         about = {key: turn[key] for key in ("status", "kind", "number", "attempt", "choice")
                  if turn.get(key) is not None}
+        if turn.get("choice") == "return":
+            about["report_visibility"] = reports.read(job, turn).visibility
         return about | dict(profile=turn["profile"])
 
     view = dict(job=job.root.name, kind=job.kind, state=state, waiting_for=lines,
                 **job.rules.summary(s), paused=s["paused"], driver=driven,
-                active={role: brief(turn) for role, turn in s["active"].items()},
+                build=build(job, s), active={role: brief(turn) for role, turn in s["active"].items()},
                 last={role: brief(turn) for role, turn in s["latest"].items()},
                 seq=s["seq"], receipt=s["receipt"], release=s["release"], work=s["work"])
     members = job.rules.members(s)
@@ -106,6 +122,11 @@ def status(job):
         view["replacements"] = {r: _replacement(job.rules.role(s, r)["profile"], log)
                                 for r, log in s["replacements"].items()}
     if job.kind == "team":
+        from .scheduling import workers
+        view["resolved_workers"] = {r: job.rules.resolved_profile(s, r) for r in workers(s)}
+        check = job.rules.check_at(s)
+        if check is not None:
+            view["lead_check_at"] = _clock(check)
         view["worker_efforts"] = dict(s["plan"].get("worker_efforts", {}))
         if s["plan"].get("worker_profiles"):
             view["worker_profiles"] = s["plan"]["worker_profiles"]
@@ -232,9 +253,11 @@ def notes(job, role=None, key=None):
         elif data.get("id") in stops and stops[data["id"]]["state"] in ("requested", "held"):
             state, verified = _stopped(job, kind, data)
             stops[data["id"]] |= dict(state=state, verified=verified, ended=receipt)
+    withdrawn = {n["text"] for n in s["notes"].values() if n["closed"] and not n["read"]}
     rows = [dict(note=name, role=note["role"], by=note["by"], at=note["at"], turn=note["number"],
                  **dict(zip(("state", "about"), _note(job, s, name))), turns=len(note["carried"]),
-                 text=job.objects.read(note["text"]).decode(),
+                 text=("[withdrawn]" if note["text"] in withdrawn
+                       else job.objects.read(note["text"]).decode()),
                  receipts=found[name], **({"steer": True} if note.get("wake") else {}))
             for name, note in s["notes"].items()]
     return [row for row in (*rows, *stops.values()) if role in (None, row["role"])
